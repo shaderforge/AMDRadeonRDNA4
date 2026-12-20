@@ -719,6 +719,797 @@ static Value *simdMatrix(IRBuilder<> &b, CallInst *c, StringRef name, std::strin
 	return nullptr;
 }
 
+// ---- S8: simdgroup_matrix tiles on v_wmma (AIR2AMDGPU_S8=1) ----
+//
+// ggml's kernel_mul_mm (and MLX's steel_gemm) keep a block of 8x8 accumulators in registers over the whole K loop and, per k step, load
+// 2 A and 4 B fragments of 8x8 from threadgroup memory and multiply every pair: mc[i] = mb[i / 4] * ma[i % 4] + mc[i]. The shuffle
+// lowering (simdMatrix) spreads each matrix over the lanes as Apple's GPU does and costs ~12 ds_bpermute and 16 FMAs per 8x8x8 multiply;
+// v_wmma_f32_16x16x16 does four of them (a 2x2 tile) in one instruction, and for two k steps in a row. This pass, before legalize():
+//
+//  1. runs the function-level -O2 pipeline once so the matrices are SSA values (arrays SROA'd, constant loops unrolled);
+//  2. finds a QUAD: four multiply_accumulate calls in one block with operands (a0,b0) (a0,b1) (a1,b0) (a1,b1), f16/bf16 in, f32 out,
+//     the a's and b's results of simdgroup_matrix_8x8_load; and merges a quad whose accumulators are exactly the results of the quad
+//     before it (each used once) into the same instruction: K = 16 instead of 8 (the second half of K otherwise is zero);
+//  3. emits ONE v_wmma for it: A and B fragments loaded straight from the loads' addresses (lane l: row/column l % 16, k = 8 * (l / 16) + j),
+//     C and D as <8 x float> in the instruction's layout (lane l: column l % 16, rows 8 * (l / 16) + j) -- a "quad value";
+//  4. the accumulators of the four matrices are converted between Apple's layout (what the rest of the translator uses: two elements a
+//     lane, see simdMatrix) and the quad value by two marker functions (toquad, fromquad.p) which are then removed again where they
+//     meet: toquad(fromquad.0(Q), ..1, ..2, ..3(Q)) is Q; toquad of zeros is zeros; four phis whose edge values are the four fromquads of
+//     one Q become a phi of Q. What stays (the stores after the K loop) is expanded into wave shuffles at its use -- once per kernel.
+// Anything the pass does not recognise is left to the shuffle lowering, and the two never mix: the values of an untouched matrix and the
+// fromquad results are the same Apple layout.
+namespace s8 {
+
+static FixedVectorType *quadTy(LLVMContext &c) { return FixedVectorType::get(Type::getFloatTy(c), 8); }
+static FixedVectorType *matTy(LLVMContext &c) { return FixedVectorType::get(Type::getFloatTy(c), 64); }
+
+static Function *marker(Module &m, StringRef name, Type *ret, ArrayRef<Type *> params) {
+	auto *f = cast<Function>(m.getOrInsertFunction(name, FunctionType::get(ret, params, false)).getCallee());
+	f->setDoesNotAccessMemory();
+	f->setDoesNotThrow();
+	f->setWillReturn();
+	return f;
+}
+
+static Function *toQuadFn(Module &m) {
+	LLVMContext &c = m.getContext();
+	return marker(m, "rdna4.s8.toquad", quadTy(c), {matTy(c), matTy(c), matTy(c), matTy(c)});
+}
+
+static Function *fromQuadFn(Module &m, unsigned p) {
+	LLVMContext &c = m.getContext();
+	return marker(m, "rdna4.s8.fromquad." + std::to_string(p), matTy(c), {quadTy(c)});
+}
+
+// v is a fromquad.p call: its quad and position
+static bool fromQuadInfo(Value *v, Value *&quad, unsigned &p) {
+	auto *c = dyn_cast<CallInst>(v);
+	if (!c || !c->getCalledFunction() || !c->getCalledFunction()->getName().starts_with("rdna4.s8.fromquad."))
+		return false;
+	quad = c->getArgOperand(0);
+	p = c->getCalledFunction()->getName().back() - '0';
+	return true;
+}
+
+static CallInst *toQuadCall(Value *v) {
+	auto *c = dyn_cast<CallInst>(v);
+	return c && c->getCalledFunction() && c->getCalledFunction()->getName() == "rdna4.s8.toquad" ? c : nullptr;
+}
+
+static bool isZeroMatrix(Value *v) {
+	if (auto *k = dyn_cast<Constant>(v))
+		return k->isNullValue();
+	auto *c = dyn_cast<CallInst>(v);
+	if (!c || !c->getCalledFunction() || !c->getCalledFunction()->getName().contains("simdgroup_matrix_8x8_init_filled"))
+		return false;
+	auto *f = dyn_cast<ConstantFP>(c->getArgOperand(0));
+	return f && f->isExactlyValue(0.0);
+}
+
+static Value *laneId(IRBuilder<> &b) {
+	return b.CreateIntrinsic(Intrinsic::amdgcn_mbcnt_lo, {}, {b.getInt32(-1), b.getInt32(0)});
+}
+
+static Value *shuffle(IRBuilder<> &b, Value *v, Value *from) {
+	return b.CreateIntrinsic(Intrinsic::amdgcn_wave_shuffle, {v->getType()}, {v, from});
+}
+
+// the lane of Apple's layout that holds element (row, col) of a matrix (the inverse of simdMatrix's fm/fn)
+static Value *appleLane(IRBuilder<> &b, Value *row, Value *col) {
+	Value *l = b.CreateAnd(b.CreateLShr(col, 1), 1);
+	l = b.CreateOr(l, b.CreateShl(b.CreateAnd(row, 3), 1));
+	l = b.CreateOr(l, b.CreateShl(b.CreateAnd(b.CreateLShr(col, 2), 1), 3));
+	return b.CreateOr(l, b.CreateShl(b.CreateAnd(b.CreateLShr(row, 2), 1), 4));
+}
+
+// quad value -> the matrix p (rows 8 * (p / 2).., columns 8 * (p % 2)..) in Apple's layout: lane l holds (fm, fn) and (fm, fn + 1)
+static Value *expandFromQuad(IRBuilder<> &b, Value *quad, unsigned p) {
+	Value *lane = laneId(b);
+	Value *q = b.CreateLShr(lane, 2);
+	Value *fm = b.CreateAdd(b.CreateAnd(q, 4), b.CreateAnd(b.CreateLShr(lane, 1), 3));
+	Value *fn = b.CreateShl(b.CreateAdd(b.CreateAnd(q, 2), b.CreateAnd(lane, 1)), 1);
+	Value *res = Constant::getNullValue(matTy(b.getContext()));
+	for (unsigned e = 0; e < 2; e++) {
+		Value *from = b.CreateAdd(b.CreateAdd(fn, b.getInt32(e)), b.getInt32(16 * (p >> 1) + 8 * (p & 1)));
+		Value *r = nullptr;
+		for (unsigned j = 0; j < 8; j++) {
+			Value *v = shuffle(b, b.CreateExtractElement(quad, b.getInt64(j)), from);   // row j of the quad's lane (16 x + 8 y + col)
+			r = r ? b.CreateSelect(b.CreateICmpEQ(fm, b.getInt32(j)), v, r) : v;
+		}
+		res = b.CreateInsertElement(res, r, b.getInt64(e));
+	}
+	return res;
+}
+
+// four matrices in Apple's layout -> the quad value: lane L slot i = M_p[i][L % 8] with p = 2 * (L / 16) + (L % 16) / 8
+static Value *expandToQuad(IRBuilder<> &b, ArrayRef<Value *> m) {
+	Value *lane = laneId(b);
+	Value *p = b.CreateAdd(b.CreateShl(b.CreateLShr(lane, 4), 1), b.CreateAnd(b.CreateLShr(lane, 3), 1));
+	Value *c8 = b.CreateAnd(lane, 7);
+	Value *e = b.CreateAnd(c8, 1);
+	Value *res = Constant::getNullValue(quadTy(b.getContext()));
+	for (unsigned i = 0; i < 8; i++) {
+		Value *from = appleLane(b, b.getInt32(i), c8);
+		Value *sel = ConstantFP::get(b.getFloatTy(), 0.0);
+		for (unsigned pp = 0; pp < 4; pp++)
+			for (unsigned ee = 0; ee < 2; ee++) {
+				Value *v = shuffle(b, b.CreateExtractElement(m[pp], b.getInt64(ee)), from);
+				Value *mine = b.CreateAnd(b.CreateICmpEQ(p, b.getInt32(pp)), b.CreateICmpEQ(e, b.getInt32(ee)));
+				sel = b.CreateSelect(mine, v, sel);
+			}
+		res = b.CreateInsertElement(res, sel, b.getInt64(i));
+	}
+	return res;
+}
+
+struct Load {   // air.simdgroup_matrix_8x8_load(ptr, extent, stride, origin)
+	CallInst *call = nullptr;
+	Value *ptr = nullptr;
+	Value *sx = nullptr, *sy = nullptr, *ox = nullptr, *oy = nullptr;   // stride and origin, i64
+	Type *et = nullptr;
+};
+
+static bool loadInfo(Value *v, Load &l) {
+	auto *c = dyn_cast<CallInst>(v);
+	if (!c || !c->getCalledFunction() || !c->getCalledFunction()->getName().contains("simdgroup_matrix_8x8_load"))
+		return false;
+	auto *vt = dyn_cast<FixedVectorType>(c->getType());
+	if (!vt || vt->getNumElements() != 64 || !(vt->getElementType()->isHalfTy() || vt->getElementType()->isBFloatTy()))
+		return false;
+	IRBuilder<> b(c);
+	l.call = c;
+	l.ptr = c->getArgOperand(0);
+	l.et = vt->getElementType();
+	l.sx = b.CreateExtractElement(c->getArgOperand(2), b.getInt64(0));
+	l.sy = b.CreateExtractElement(c->getArgOperand(2), b.getInt64(1));
+	l.ox = b.CreateExtractElement(c->getArgOperand(3), b.getInt64(0));
+	l.oy = b.CreateExtractElement(c->getArgOperand(3), b.getInt64(1));
+	return true;
+}
+
+struct Quad {
+	CallInst *call[4] = {};   // p = 2 * x + y: x selects the A operand (rows), y the B operand (columns)
+	Load a[2], b[2];
+	Value *acc[4] = {};
+	BasicBlock *bb = nullptr;
+	Type *et = nullptr;
+};
+
+// a multiply_accumulate this pass takes: f16 or bf16 operands (both the same) and a f32 accumulator
+static bool isMma(CallInst *c, Type *&et) {
+	if (!c->getCalledFunction() || !c->getCalledFunction()->getName().contains("simdgroup_matrix_8x8_multiply_accumulate") || c->arg_size() != 3)
+		return false;
+	auto *ta = dyn_cast<FixedVectorType>(c->getArgOperand(0)->getType()), *tb = dyn_cast<FixedVectorType>(c->getArgOperand(1)->getType()),
+	     *tc = dyn_cast<FixedVectorType>(c->getArgOperand(2)->getType());
+	if (!ta || !tb || !tc || ta->getNumElements() != 64 || ta != tb || tc->getNumElements() != 64 || !tc->getElementType()->isFloatTy())
+		return false;
+	et = ta->getElementType();
+	return et->isHalfTy() || et->isBFloatTy();
+}
+
+// nothing between `from` and `to` (one block, in order) may change what a load reads
+static bool memoryQuiet(Instruction *from, Instruction *to) {
+	for (Instruction *i = from; i && i != to; i = i->getNextNode()) {
+		auto *c = dyn_cast<CallInst>(i);
+		if (c && c->getCalledFunction() && c->getCalledFunction()->getName() == "air.simdgroup.barrier")
+			continue;   // a barrier without memory flags orders nothing in a lock-step wave
+		if (c && c->getCalledFunction() && c->getCalledFunction()->getName().contains("simdgroup_matrix_8x8_") &&
+		    !c->getCalledFunction()->getName().contains("store"))
+			continue;   // loads, multiplies, inits: no write
+		if (i->mayWriteToMemory() || (c && !c->doesNotAccessMemory() && !c->onlyReadsMemory()))
+			return false;
+	}
+	return true;
+}
+
+static Instruction *later(Instruction *a, Instruction *b) { return a->comesBefore(b) ? b : a; }
+static Instruction *earlier(Instruction *a, Instruction *b) { return a->comesBefore(b) ? a : b; }
+
+static Value *sel4(IRBuilder<> &b, Value *x, Value *s, Value *v00, Value *v01, Value *v10, Value *v11) {
+	// x, s: i1 conditions "second", result v[x][s]
+	return b.CreateSelect(s, b.CreateSelect(x, v11, v01), b.CreateSelect(x, v10, v00));
+}
+
+// lane l of an aligned group of 8 takes the value of lane l ^ d (d = 1, 2, 4): v_mov_b32_dpp8, no LDS, no waits
+static Value *dpp8xor(IRBuilder<> &b, Value *v, unsigned d) {
+	unsigned sel = 0;
+	for (unsigned i = 0; i < 8; i++)
+		sel |= (i ^ d) << (3 * i);
+	return b.CreateIntrinsic(Intrinsic::amdgcn_mov_dpp8, {b.getInt32Ty()}, {v, b.getInt32(sel)});
+}
+
+// 8 x 8 transpose of 16-bit values over the 8 lanes of a DPP8 group: lane j holds row j (8 elements, 4 dwords), afterwards it holds column j.
+// Three butterfly stages (lane bit 2 <-> element bit 2, 1 <-> 1, 0 <-> 0), 8 DPP moves and selects; the strided B fragment cost 8 ds_load_u16 a lane
+// with bank conflicts (AIR2AMDGPU_S8_ZERO=b: removing them is +71 % pp512), this costs one ds_load_b128 and about 30 VALU.
+static Value *transpose8x8(IRBuilder<> &b, Value *rows, Value *lane) {
+	Type *i32 = b.getInt32Ty(), *vt = rows->getType();
+	auto *v4 = FixedVectorType::get(i32, 4);
+	Value *vec = b.CreateBitCast(rows, v4);
+	Value *w[4], *n[4];
+	for (unsigned c = 0; c < 4; c++)
+		w[c] = b.CreateExtractElement(vec, b.getInt32(c));
+	auto bitSet = [&](unsigned d) { return b.CreateICmpNE(b.CreateAnd(lane, b.getInt32(d)), b.getInt32(0)); };
+	// lane bit 2 <-> element bit 2: dwords (0,2) and (1,3)
+	Value *c2 = bitSet(4);
+	for (unsigned m = 0; m < 2; m++) {
+		Value *r = dpp8xor(b, b.CreateSelect(c2, w[m], w[m + 2]), 4);
+		n[m] = b.CreateSelect(c2, r, w[m]);
+		n[m + 2] = b.CreateSelect(c2, w[m + 2], r);
+	}
+	for (unsigned c = 0; c < 4; c++)
+		w[c] = n[c];
+	// lane bit 1 <-> element bit 1: dwords (0,1) and (2,3)
+	Value *c1 = bitSet(2);
+	for (unsigned p = 0; p < 4; p += 2) {
+		Value *r = dpp8xor(b, b.CreateSelect(c1, w[p], w[p + 1]), 2);
+		n[p] = b.CreateSelect(c1, r, w[p]);
+		n[p + 1] = b.CreateSelect(c1, w[p + 1], r);
+	}
+	for (unsigned c = 0; c < 4; c++)
+		w[c] = n[c];
+	// lane bit 0 <-> element bit 0: the two halves of each dword. The partner's whole dword comes over (one DPP move), v_perm_b32 picks the
+	// halves: an even lane keeps its low half and takes the partner's low one above it, an odd lane takes the partner's high half and keeps
+	// its own above (perm's selector bytes 0-3 name src1's, 4-7 src0's); the selector is the same for every dword. AIR2AMDGPU_S8_OLDHALVES=1: the
+	// shift/mask/select form of before.
+	Value *c0 = bitSet(1);
+	if (!getenv("AIR2AMDGPU_S8_OLDHALVES")) {
+		Value *sel = b.CreateSelect(c0, b.getInt32(0x03020706), b.getInt32(0x05040100));
+		for (unsigned c = 0; c < 4; c++)
+			n[c] = b.CreateIntrinsic(Intrinsic::amdgcn_perm, {}, {dpp8xor(b, w[c], 1), w[c], sel});
+	} else {
+		Value *lo = b.getInt32(0xffff), *hiMask = b.getInt32(0xffff0000u);
+		for (unsigned c = 0; c < 4; c++) {
+			Value *wl = b.CreateAnd(w[c], lo), *wh = b.CreateAnd(w[c], hiMask);
+			Value *r = dpp8xor(b, b.CreateSelect(c0, wl, b.CreateLShr(w[c], b.getInt32(16))), 1);
+			n[c] = b.CreateSelect(c0, b.CreateOr(r, wh), b.CreateOr(wl, b.CreateShl(r, b.getInt32(16))));
+		}
+	}
+	Value *out = PoisonValue::get(v4);
+	for (unsigned c = 0; c < 4; c++)
+		out = b.CreateInsertElement(out, n[c], b.getInt32(c));
+	return b.CreateBitCast(out, vt);
+}
+
+// the fragment of one operand: lane l reads the 8 values of its row (A) or column (B) of the 16 x 16 operand; `d[x][s]` is the load
+// that holds the 8 x 8 for block x and k half s. isA: rows, k contiguous in the load as (origin.x + k) * sx; B: columns as k * sy.
+static Value *fragment(IRBuilder<> &b, const Load d[2][2], bool isA, const DataLayout &dl) {
+	Type *et = d[0][0].et;
+	Value *lane = laneId(b);
+	Value *r = b.CreateAnd(lane, 7);                                   // row (A) / column (B) inside the 8 x 8
+	Value *x = b.CreateICmpNE(b.CreateAnd(lane, 8), b.getInt32(0));    // which 8 x 8 of the 16
+	Value *s = b.CreateICmpUGE(lane, b.getInt32(16));                  // which k half
+	Type *i64 = b.getInt64Ty();
+	Value *r64 = b.CreateZExt(r, i64);
+	Value *base[2][2], *step[2][2];
+	bool sameConst = true;
+	int64_t k0 = -1;
+	for (int xi = 0; xi < 2; xi++)
+		for (int si = 0; si < 2; si++) {
+			const Load &l = d[xi][si];
+			Value *off, *kStep;
+			if (isA) {   // element (row r, column k) at (ox + k) * sx + (oy + r) * sy
+				off = b.CreateAdd(b.CreateMul(l.ox, l.sx), b.CreateMul(b.CreateAdd(l.oy, r64), l.sy));
+				kStep = l.sx;
+			} else {     // element (row k, column r) at (ox + r) * sx + (oy + k) * sy
+				off = b.CreateAdd(b.CreateMul(b.CreateAdd(l.ox, r64), l.sx), b.CreateMul(l.oy, l.sy));
+				kStep = l.sy;
+			}
+			base[xi][si] = b.CreateGEP(et, l.ptr, {off});
+			step[xi][si] = kStep;
+			auto *ci = dyn_cast<ConstantInt>(kStep);
+			if (!ci || (k0 >= 0 && ci->getSExtValue() != k0))
+				sameConst = false;
+			else
+				k0 = ci->getSExtValue();
+		}
+	Value *ptr = sel4(b, x, s, base[0][0], base[0][1], base[1][0], base[1][1]);
+	if (const char *lp = getenv("AIR2AMDGPU_S8_LOG")) {   // diagnostic: what the fragment loads look like (appended to the file)
+		std::string o;
+		raw_string_ostream os(o);
+		os << (isA ? "A" : "B") << " sameConst=" << sameConst << " k0=" << k0;
+		for (int xi = 0; xi < 2; xi++)
+			for (int si = 0; si < 2; si++) {
+				auto *cx = dyn_cast<ConstantInt>(d[xi][si].sx);
+				auto *cy = dyn_cast<ConstantInt>(d[xi][si].sy);
+				os << " [sx=" << (cx ? std::to_string(cx->getSExtValue()) : "dyn") << " sy=" << (cy ? std::to_string(cy->getSExtValue()) : "dyn") << "]";
+			}
+		os << " align=" << getKnownAlignment(ptr, dl).value() << "\n";
+		if (FILE *f = fopen(lp, "a")) {
+			fputs(o.c_str(), f);
+			fclose(f);
+		}
+	}
+	auto *vt = FixedVectorType::get(et, 8);
+	// MEASUREMENT ONLY (AIR2AMDGPU_S8_ZERO = "a", "b" or "ab"): the fragment of that operand is zero, its loads vanish. The values are wrong; the
+	// time is the bound of what faster fragment loads of that operand could buy.
+	if (const char *z = getenv("AIR2AMDGPU_S8_ZERO"))
+		if (strchr(z, isA ? 'a' : 'b'))
+			return Constant::getNullValue(vt);
+	if (sameConst) {
+		if (k0 == 1) {   // contiguous: one 16-byte vector load
+			Align al = getKnownAlignment(ptr, dl);
+			return b.CreateAlignedLoad(vt, ptr, std::min(al, Align(16)));
+		}
+		// B with the columns contiguous (sx == 1) and the rows 16 bytes aligned: lane j loads row j (k = j) as ONE 16-byte vector and the 8 lanes of a
+		// group transpose in registers (AIR2AMDGPU_S8_NOTR=1 turns this off, for the before/after of the measurement)
+		if (!isA && !getenv("AIR2AMDGPU_S8_NOTR")) {
+			bool unit = true;
+			for (int xi = 0; xi < 2; xi++)
+				for (int si = 0; si < 2; si++) {
+					auto *cx = dyn_cast<ConstantInt>(d[xi][si].sx);
+					unit = unit && cx && cx->getSExtValue() == 1;
+				}
+			if (unit) {
+				Value *rowBase[2][2];
+				for (int xi = 0; xi < 2; xi++)
+					for (int si = 0; si < 2; si++) {
+						const Load &l = d[xi][si];
+						rowBase[xi][si] = b.CreateGEP(et, l.ptr, {b.CreateAdd(b.CreateMul(l.ox, l.sx), b.CreateMul(b.CreateAdd(l.oy, r64), l.sy))});
+					}
+				Value *rowPtr = sel4(b, x, s, rowBase[0][0], rowBase[0][1], rowBase[1][0], rowBase[1][1]);
+				// like the A fragment: the known alignment is all the load claims (gfx12 takes unaligned LDS b128; measured on A: align 1 still gives ds_load_b128)
+				Align al = getKnownAlignment(rowPtr, dl);
+				if (getenv("AIR2AMDGPU_S8_NOTRANS_FAKE"))   // MEASUREMENT ONLY: the b128 load without the register transpose (wrong values)
+					return b.CreateAlignedLoad(vt, rowPtr, std::min(al, Align(16)));
+				return transpose8x8(b, b.CreateAlignedLoad(vt, rowPtr, std::min(al, Align(16))), lane);
+			}
+		}
+		// strided elements (B: the 8 k of a column are 16 bytes apart): 8 loads of 16 bits (ds_load_u16_d16 and _d16_hi into one register: measured
+		// the same as a register each and 16 ALU fewer)
+		Value *v = PoisonValue::get(vt);
+		for (unsigned k = 0; k < 8; k++)
+			v = b.CreateInsertElement(v, b.CreateAlignedLoad(et, b.CreateGEP(et, ptr, {b.getInt64(k * k0)}), Align(2)), b.getInt64(k));
+		return v;
+	}
+	Value *st = sel4(b, x, s, step[0][0], step[0][1], step[1][0], step[1][1]);
+	Value *v = PoisonValue::get(vt);
+	for (unsigned k = 0; k < 8; k++)
+		v = b.CreateInsertElement(v, b.CreateAlignedLoad(et, b.CreateGEP(et, ptr, {b.CreateMul(b.getInt64(k), st)}), Align(2)), b.getInt64(k));
+	return v;
+}
+
+static bool run(Function &f) {
+	// worth the function pipeline only for a kernel with an f16/bf16 multiply (a loop over the matrix array has ONE call before it unrolls)
+	unsigned mmas = 0;
+	for (Instruction &i : instructions(f))
+		if (auto *c = dyn_cast<CallInst>(&i)) {
+			Type *et;
+			mmas += isMma(c, et);
+		}
+	const bool dbg = getenv("AIR2AMDGPU_S8") && *getenv("AIR2AMDGPU_S8") >= '2' && *getenv("AIR2AMDGPU_S8") <= '4';   // 2: a report, 3: and the function's IR after (5: the IR before the markers are expanded)
+	if (dbg)
+		errs() << "s8: " << mmas << " multiplies before the pipeline\n";
+	if (!mmas)
+		return false;
+	Module &m = *f.getParent();
+	LLVMContext &ctx = m.getContext();
+	const DataLayout &dl = m.getDataLayout();
+
+	// 1. SSA form: the function-level -O2 pipeline (SROA, unrolling of the constant loops over the matrix arrays, instcombine)
+	{
+		LoopAnalysisManager lam;
+		FunctionAnalysisManager fam;
+		CGSCCAnalysisManager cam;
+		ModuleAnalysisManager mam;
+		PassBuilder pb;
+		pb.registerModuleAnalyses(mam);
+		pb.registerCGSCCAnalyses(cam);
+		pb.registerFunctionAnalyses(fam);
+		pb.registerLoopAnalyses(lam);
+		pb.crossRegisterProxies(lam, fam, cam, mam);
+		FunctionPassManager fpm = pb.buildFunctionSimplificationPipeline(OptimizationLevel::O2, ThinOrFullLTOPhase::None);
+		fpm.run(f, fam);
+	}
+
+	if (dbg) {
+		unsigned n = 0, loads = 0, phis = 0;
+		for (Instruction &i : instructions(f)) {
+			if (auto *c = dyn_cast<CallInst>(&i)) {
+				Type *et;
+				n += isMma(c, et);
+				Load l;
+				loads += c->getCalledFunction() && c->getCalledFunction()->getName().contains("simdgroup_matrix_8x8_load");
+			}
+			phis += isa<PHINode>(i);
+		}
+		errs() << "s8: after the pipeline " << n << " multiplies, " << loads << " loads, " << phis << " phis, " << f.size() << " blocks\n";
+	}
+	if (getenv("AIR2AMDGPU_S8") && *getenv("AIR2AMDGPU_S8") == '4')
+		return false;   // diagnostic: the pipeline only, no tiles
+	// 2. quads
+	std::vector<Quad> quads;
+	for (BasicBlock &bb : f) {
+		std::vector<CallInst *> mmas;
+		for (Instruction &i : bb)
+			if (auto *c = dyn_cast<CallInst>(&i); c) {
+				Type *et;
+				if (isMma(c, et))
+					mmas.push_back(c);
+			}
+		std::set<CallInst *> used;
+		for (CallInst *c0 : mmas) {
+			if (used.count(c0))
+				continue;
+			Value *a0 = c0->getArgOperand(0), *b0 = c0->getArgOperand(1);
+			CallInst *c1 = nullptr, *c2 = nullptr, *c3 = nullptr;
+			for (CallInst *c : mmas)
+				if (!used.count(c) && c != c0 && c->getArgOperand(0) == a0 && c->getArgOperand(1) != b0 && !c1)
+					c1 = c;
+			for (CallInst *c : mmas)
+				if (!used.count(c) && c != c0 && c->getArgOperand(1) == b0 && c->getArgOperand(0) != a0 && !c2)
+					c2 = c;
+			if (!c1 || !c2)
+				continue;
+			for (CallInst *c : mmas)
+				if (!used.count(c) && c != c0 && c->getArgOperand(0) == c2->getArgOperand(0) && c->getArgOperand(1) == c1->getArgOperand(1) && !c3)
+					c3 = c;
+			if (!c3)
+				continue;
+			Quad q;
+			q.bb = &bb;
+			q.call[0] = c0, q.call[1] = c1, q.call[2] = c2, q.call[3] = c3;   // (a0,b0) (a0,b1) (a1,b0) (a1,b1)
+			bool ok = isMma(c0, q.et) && loadInfo(a0, q.a[0]) && loadInfo(c2->getArgOperand(0), q.a[1]) && loadInfo(b0, q.b[0]) &&
+			          loadInfo(c1->getArgOperand(1), q.b[1]);
+			for (Load *l : {&q.a[0], &q.a[1], &q.b[0], &q.b[1]})
+				ok = ok && l->call->getParent() == &bb;
+			for (int p = 0; ok && p < 4; p++)
+				q.acc[p] = q.call[p]->getArgOperand(2);
+			// independent: no accumulator is one of the quad's own results
+			for (int p = 0; ok && p < 4; p++)
+				for (int o = 0; o < 4; o++)
+					ok = ok && q.acc[p] != q.call[o];
+			if (!ok)
+				continue;
+			for (CallInst *c : q.call)
+				used.insert(c);
+			quads.push_back(q);
+		}
+	}
+	if (dbg)
+		errs() << "s8: " << quads.size() << " quads\n";
+	if (quads.empty())
+		return false;
+
+	// 3. merge a quad into the one that follows it, when its accumulators are exactly the first's results (each used only there)
+	struct Unit {
+		Quad first, second;   // second.call[0] == nullptr: a single quad
+		bool two = false;
+	};
+	std::vector<Unit> units;
+	std::set<size_t> merged;
+	for (size_t i = 0; i < quads.size(); i++) {
+		if (merged.count(i))
+			continue;
+		Unit u;
+		u.first = quads[i];
+		for (size_t j = 0; j < quads.size(); j++) {
+			if (j == i || merged.count(j) || quads[j].bb != quads[i].bb || quads[j].et != quads[i].et)
+				continue;
+			bool chain = true;
+			for (int p = 0; p < 4; p++)
+				chain = chain && quads[j].acc[p] == quads[i].call[p] && quads[i].call[p]->hasOneUse();
+			if (!chain)
+				continue;
+			u.second = quads[j];
+			u.two = true;
+			merged.insert(j);
+			break;
+		}
+		merged.insert(i);
+		units.push_back(u);
+	}
+
+	if (dbg)
+		errs() << "s8: " << units.size() << " units (" << merged.size() << " quads merged or single)\n";
+	bool changed = false;
+	std::vector<CallInst *> dead;
+	for (Unit &u : units) {
+		const Quad &q1 = u.first, &q2 = u.two ? u.second : u.first;
+		// the instruction sits before the last multiply of the unit; the loads move there, so nothing between may write memory, and the
+		// results of the unit's multiplies are not used before it
+		Instruction *at = q2.call[0];
+		for (const Quad *q : {&q1, &q2})
+			for (CallInst *c : q->call)
+				at = later(at, c);
+		Instruction *first = q1.call[0];
+		for (const Quad *q : {&q1, &q2})
+			for (const Load *l : {&q->a[0], &q->a[1], &q->b[0], &q->b[1]})
+				first = earlier(first, l->call);
+		bool ok = memoryQuiet(first, at);
+		std::set<Instruction *> unitCalls;
+		for (const Quad *q : {&q1, &q2})
+			for (CallInst *c : q->call)
+				unitCalls.insert(c);
+		for (Instruction *c : unitCalls)
+			for (User *us : c->users()) {
+				auto *ui = dyn_cast<Instruction>(us);
+				if (!ui || unitCalls.count(ui) || isa<PHINode>(ui))
+					continue;   // a phi reads it at the end of the block
+				if (ui->getParent() == q1.bb && ui->comesBefore(at))
+					ok = false;   // used before the instruction that will define it
+			}
+		if (dbg)
+			errs() << "s8: unit " << (u.two ? "of two quads" : "single") << (ok ? " emitted" : " refused (memory or use order)") << "\n";
+		if (!ok)
+			continue;
+
+		IRBuilder<> b(at);
+		const bool bf = q1.et->isBFloatTy();
+		Load dA[2][2], dB[2][2];
+		for (int x = 0; x < 2; x++)
+			for (int s = 0; s < 2; s++) {
+				dA[x][s] = (s && u.two ? q2 : q1).a[x];
+				dB[x][s] = (s && u.two ? q2 : q1).b[x];   // dB[y][s]
+			}
+		Value *fa = fragment(b, dA, true, dl), *fb = fragment(b, dB, false, dl);
+		if (!u.two) {   // k half 1 has no data: zero it, so nothing is multiplied by it (not even a NaN)
+			Value *hi = b.CreateICmpUGE(laneId(b), b.getInt32(16));
+			fa = b.CreateSelect(hi, Constant::getNullValue(fa->getType()), fa);
+			fb = b.CreateSelect(hi, Constant::getNullValue(fb->getType()), fb);
+		}
+		// the call's operand now, not the one seen at detection: an earlier unit has replaced its results by markers since
+		Value *accIn[4] = {q1.call[0]->getArgOperand(2), q1.call[1]->getArgOperand(2), q1.call[2]->getArgOperand(2), q1.call[3]->getArgOperand(2)};
+		Value *c = b.CreateCall(toQuadFn(m), {accIn[0], accIn[1], accIn[2], accIn[3]});
+		Value *res;
+		if (bf) {
+			auto *i16 = FixedVectorType::get(b.getInt16Ty(), 8);
+			res = b.CreateIntrinsic(quadTy(ctx), Intrinsic::amdgcn_wmma_f32_16x16x16_bf16, {b.CreateBitCast(fa, i16), b.CreateBitCast(fb, i16), c});
+		} else {
+			res = b.CreateIntrinsic(quadTy(ctx), Intrinsic::amdgcn_wmma_f32_16x16x16_f16, {fa, fb, c});
+		}
+		for (int p = 0; p < 4; p++) {
+			Value *out = b.CreateCall(fromQuadFn(m, p), {res});
+			q2.call[p]->replaceAllUsesWith(out);
+		}
+		for (CallInst *call : q2.call)
+			dead.push_back(call);
+		if (u.two)
+			for (CallInst *call : q1.call)
+				dead.push_back(call);
+		changed = true;
+	}
+	// the multiplies of a merged first quad had one use (the second quad's, replaced above): all gone
+	for (CallInst *c : dead)
+		if (c->use_empty())
+			c->eraseFromParent();
+		else
+			c->replaceAllUsesWith(PoisonValue::get(c->getType())), c->eraseFromParent();   // only a bug could get here; poison, not a dangling use
+	if (!changed)
+		return false;
+
+	// 3b. What keeps the accumulators from staying in the quad layout through a loop (MLX's steel BlockMMA keeps them as <2 x float> per lane, built into
+	// a matrix through thread_elements, so each iteration began with toquad and ended with fromquad: 512 ds_bpermute a K loop):
+	//  - toquad reads elements 0 and 1 of its matrices only, so a blend that takes them from its first operand is that operand;
+	//  - a <2 x float> phi whose only users widen it (elements 0 and 1 at the front) and whose edge values are the first two elements of a matrix
+	//    (or zero) is a phi of the matrix: the rule below that turns four phis with the four fromquads of one Q into a phi of Q then applies.
+	{
+		auto firstTwoOf = [&](Value *v) -> Value * {
+			auto *sv = dyn_cast<ShuffleVectorInst>(v);
+			if (!sv || sv->getType() != matTy(ctx) || sv->getOperand(0)->getType() != matTy(ctx))
+				return nullptr;
+			ArrayRef<int> mk = sv->getShuffleMask();
+			return mk.size() >= 2 && mk[0] == 0 && mk[1] == 1 ? sv->getOperand(0) : nullptr;
+		};
+		for (Instruction &i : instructions(f))
+			if (CallInst *t = toQuadCall(&i))
+				for (unsigned p = 0; p < 4; p++) {
+					Value *a = t->getArgOperand(p);
+					while (Value *x = firstTwoOf(a))
+						a = x;
+					t->setArgOperand(p, a);
+				}
+		FixedVectorType *pairTy = FixedVectorType::get(Type::getFloatTy(ctx), 2);
+		for (BasicBlock &bb : f) {
+			std::vector<PHINode *> phis;
+			for (PHINode &p : bb.phis())
+				if (p.getType() == pairTy)
+					phis.push_back(&p);
+			for (PHINode *p : phis) {
+				bool ok = p->getNumUses() > 0;
+				for (User *us : p->users()) {
+					auto *sv = dyn_cast<ShuffleVectorInst>(us);
+					ArrayRef<int> mk = sv ? sv->getShuffleMask() : ArrayRef<int>();
+					ok = ok && sv && sv->getType() == matTy(ctx) && sv->getOperand(0) == p && mk.size() >= 2 && mk[0] == 0 && mk[1] == 1;
+				}
+				std::vector<Value *> wide;
+				for (unsigned k = 0; ok && k < p->getNumIncomingValues(); k++) {
+					Value *v = p->getIncomingValue(k);
+					auto *sv = dyn_cast<ShuffleVectorInst>(v);
+					if (isa<Constant>(v) && cast<Constant>(v)->isNullValue())
+						wide.push_back(Constant::getNullValue(matTy(ctx)));
+					else if (sv && sv->getOperand(0)->getType() == matTy(ctx) && sv->getShuffleMask().equals({0, 1}))
+						wide.push_back(sv->getOperand(0));
+					else
+						ok = false;
+				}
+				if (!ok)
+					continue;
+				PHINode *w = PHINode::Create(matTy(ctx), p->getNumIncomingValues(), "s8w", p->getIterator());
+				for (unsigned k = 0; k < p->getNumIncomingValues(); k++)
+					w->addIncoming(wide[k], p->getIncomingBlock(k));
+				std::vector<User *> users(p->user_begin(), p->user_end());
+				for (User *us : users) {
+					us->replaceAllUsesWith(w);
+					cast<Instruction>(us)->eraseFromParent();
+				}
+				p->eraseFromParent();
+			}
+		}
+	}
+	auto sweepDead = [&]() {
+		for (bool again = true; again;) {
+			again = false;
+			for (BasicBlock &bb : f)
+				for (Instruction &i : make_early_inc_range(bb))
+					if (isInstructionTriviallyDead(&i)) {
+						i.eraseFromParent();
+						again = true;
+					}
+		}
+	};
+	sweepDead();
+
+	// 4. the markers meet: fixpoint of the rules
+	for (bool again = true; again;) {
+		again = false;
+		// toquad(fromquad.0..3 of one Q) = Q; toquad(zeros) = zeros
+		for (BasicBlock &bb : f)
+			for (Instruction &i : make_early_inc_range(bb)) {
+				CallInst *t = toQuadCall(&i);
+				if (!t)
+					continue;
+				Value *q = nullptr;
+				bool same = true, zeros = true;
+				for (unsigned p = 0; p < 4; p++) {
+					Value *qq;
+					unsigned pos;
+					if (!fromQuadInfo(t->getArgOperand(p), qq, pos) || pos != p || (q && qq != q))
+						same = false;
+					else
+						q = qq;
+					zeros = zeros && isZeroMatrix(t->getArgOperand(p));
+				}
+				if (same && q) {
+					t->replaceAllUsesWith(q);
+					t->eraseFromParent();
+					again = true;
+				} else if (zeros) {
+					t->replaceAllUsesWith(Constant::getNullValue(quadTy(ctx)));
+					t->eraseFromParent();
+					again = true;
+				}
+			}
+		// four phis with the four fromquads of one Q on an edge: a phi of Q
+		for (BasicBlock &bb : f) {
+			std::vector<PHINode *> phis;
+			for (PHINode &p : bb.phis())
+				if (p.getType() == matTy(ctx))
+					phis.push_back(&p);
+			std::set<PHINode *> gone;
+			for (PHINode *p : phis) {
+				if (gone.count(p))
+					continue;
+				for (unsigned ix = 0; ix < p->getNumIncomingValues(); ix++) {
+					Value *q;
+					unsigned pos;
+					if (!fromQuadInfo(p->getIncomingValue(ix), q, pos))
+						continue;
+					BasicBlock *edge = p->getIncomingBlock(ix);
+					PHINode *grp[4] = {};
+					grp[pos] = p;
+					for (PHINode *p2 : phis) {
+						int ix2 = p2 == p ? -1 : p2->getBasicBlockIndex(edge);
+						Value *q2;
+						unsigned pos2;
+						if (ix2 >= 0 && !gone.count(p2) && fromQuadInfo(p2->getIncomingValue(ix2), q2, pos2) && q2 == q && !grp[pos2])
+							grp[pos2] = p2;
+					}
+					if (!grp[0] || !grp[1] || !grp[2] || !grp[3])
+						continue;
+					PHINode *qp = PHINode::Create(quadTy(ctx), p->getNumIncomingValues(), "s8q", bb.begin());
+					for (unsigned k = 0; k < p->getNumIncomingValues(); k++) {
+						BasicBlock *e = p->getIncomingBlock(k);
+						Value *v[4];
+						for (int g = 0; g < 4; g++)
+							v[g] = grp[g]->getIncomingValueForBlock(e);
+						IRBuilder<> eb(e->getTerminator());
+						qp->addIncoming(eb.CreateCall(toQuadFn(m), {v[0], v[1], v[2], v[3]}), e);
+					}
+					IRBuilder<> ib(&*bb.getFirstInsertionPt());
+					for (int g = 0; g < 4; g++) {
+						grp[g]->replaceAllUsesWith(ib.CreateCall(fromQuadFn(m, g), {qp}));
+						gone.insert(grp[g]);
+					}
+					for (int g = 0; g < 4; g++)
+						grp[g]->eraseFromParent();
+					again = true;
+					break;
+				}
+			}
+		}
+	}
+
+	// 4b. A fromquad that reaches only phis, through the narrowing to a lane's two elements, is computed on the edge of each phi (split where the block
+	// branches elsewhere): a loop's last value is converted once, where the loop is left, not in every iteration.
+	{
+		std::vector<CallInst *> fqs;
+		for (Instruction &i : instructions(f))
+			if (auto *c = dyn_cast<CallInst>(&i); c && c->getCalledFunction() && c->getCalledFunction()->getName().starts_with("rdna4.s8.fromquad."))
+				fqs.push_back(c);
+		for (CallInst *fq : fqs) {
+			const unsigned pos = fq->getCalledFunction()->getName().back() - '0';
+			Value *q = fq->getArgOperand(0);
+			std::vector<ShuffleVectorInst *> narrows;
+			for (User *us : fq->users())
+				if (auto *sv = dyn_cast<ShuffleVectorInst>(us); sv && sv->getOperand(0) == fq && sv->getType()->getPrimitiveSizeInBits() < matTy(ctx)->getPrimitiveSizeInBits())
+					narrows.push_back(sv);
+			for (ShuffleVectorInst *sv : narrows) {
+				bool onlyPhis = sv->getNumUses() > 0;
+				for (User *us : sv->users())
+					onlyPhis = onlyPhis && isa<PHINode>(us);
+				if (!onlyPhis)
+					continue;
+				std::vector<Use *> uses;
+				for (Use &pu : sv->uses())
+					uses.push_back(&pu);
+				for (Use *pu : uses) {
+					auto *ph = cast<PHINode>(pu->getUser());
+					BasicBlock *inc = ph->getIncomingBlock(*pu);
+					if (inc->getTerminator()->getNumSuccessors() > 1) {
+						inc = SplitEdge(inc, ph->getParent());
+						inc->getTerminator()->setMetadata(LLVMContext::MD_loop, nullptr);   // (the loop's unroll hints belong to its latch, not to this edge)
+					}
+					IRBuilder<> b(inc->getTerminator());
+					Value *nf = b.CreateCall(fromQuadFn(m, pos), {q});
+					pu->set(b.CreateShuffleVector(nf, sv->getShuffleMask()));
+				}
+			}
+		}
+	}
+	sweepDead();
+	if (getenv("AIR2AMDGPU_S8") && *getenv("AIR2AMDGPU_S8") == '5')   // diagnostic: the function with the markers that did not meet
+		f.print(errs());
+	// 5. what is left of the markers becomes shuffles, where it is used (a phi's: on its edge)
+	std::vector<CallInst *> froms, tos;
+	for (Instruction &i : instructions(f))
+		if (auto *c = dyn_cast<CallInst>(&i); c && c->getCalledFunction()) {
+			StringRef n = c->getCalledFunction()->getName();
+			if (n.starts_with("rdna4.s8.fromquad."))
+				froms.push_back(c);
+			else if (n == "rdna4.s8.toquad")
+				tos.push_back(c);
+		}
+	for (CallInst *t : tos) {
+		IRBuilder<> b(t);
+		t->replaceAllUsesWith(expandToQuad(b, {t->getArgOperand(0), t->getArgOperand(1), t->getArgOperand(2), t->getArgOperand(3)}));
+		t->eraseFromParent();
+	}
+	for (CallInst *fq : froms) {
+		const unsigned p = fq->getCalledFunction()->getName().back() - '0';
+		Value *q = fq->getArgOperand(0);
+		for (Use &u : make_early_inc_range(fq->uses())) {
+			auto *ui = cast<Instruction>(u.getUser());
+			Instruction *at = ui;
+			if (auto *ph = dyn_cast<PHINode>(ui)) {
+				BasicBlock *inc = ph->getIncomingBlock(u);
+				// a block that also branches elsewhere (a loop's latch that exits through the phi's block): on a block of its own on that edge, or the
+				// shuffles ran in every iteration (512 ds_bpermute a K loop in MLX's qmm)
+				if (inc->getTerminator()->getNumSuccessors() > 1) {
+					inc = SplitEdge(inc, ph->getParent());
+					inc->getTerminator()->setMetadata(LLVMContext::MD_loop, nullptr);
+				}
+				at = inc->getTerminator();
+			}
+			IRBuilder<> b(at);
+			u.set(expandFromQuad(b, q, p));
+		}
+		fq->eraseFromParent();
+	}
+	return true;
+}
+
+}   // namespace s8
+
 static std::string legalize(Function &k) {
 	LLVMContext &ctx = k.getContext();
 	PointerType *global = PointerType::get(ctx, 1);
@@ -1986,11 +2777,13 @@ static bool kernelDesc(const Function &entry, const SmallVectorImpl<char> &objec
 // holds (16 waves of 64 = 1024 lanes against 512), which is what Geekbench 7's image filters and its pressure solver spend their time on
 // (2026-12-11). The ray traversal of rtlib.c is kept wave-of-32 too, but by hasRayQuery in compile(): linking rtlib.c inlines and erases
 // rdna4_rt_intersect, so it is no longer visible here.
+// A v_wmma (the S8 pass's, or a hand-written kernel's) is one too: its operand and result layouts are those of a wave of 32 lanes (lane l:
+// row or column l % 16, k half l / 16), and a wave of 64 would build a different instruction around the same lane arithmetic.
 static bool waveOf32(const Function &k) {
 	static const StringRef prefixes[] = {"llvm.amdgcn.wave.", "llvm.amdgcn.mbcnt.", "llvm.amdgcn.ballot", "llvm.amdgcn.permlane",
 	                                     "llvm.amdgcn.readfirstlane", "llvm.amdgcn.readlane", "llvm.amdgcn.update.dpp",
 	                                     "llvm.amdgcn.mov.dpp", "llvm.amdgcn.ds.bpermute", "llvm.amdgcn.ds.swizzle",
-	                                     "llvm.amdgcn.wqm", "llvm.amdgcn.quad"};
+	                                     "llvm.amdgcn.wqm", "llvm.amdgcn.quad", "llvm.amdgcn.wmma.", "llvm.amdgcn.swmma."};
 	const SyncScope::ID wavefront = k.getContext().getOrInsertSyncScopeID("wavefront");
 	for (const Instruction &i : instructions(k)) {
 		if (auto *f = dyn_cast<FenceInst>(&i); f && f->getSyncScopeID() == wavefront)
@@ -2036,6 +2829,12 @@ static std::string compile(Module &m, Function *entry, Function *air, bool pal, 
 				f.eraseFromParent();
 				again = true;
 			}
+	}
+	// S8: tiles of simdgroup_matrix multiplies on v_wmma (opt-in: AIR2AMDGPU_S8=1; 2-5 add diagnostics)
+	if (const char *e = getenv("AIR2AMDGPU_S8"); e && *e >= '1' && *e <= '5') {
+		const bool changed = s8::run(*entry);
+		if (changed && *e == '3')
+			errs() << *entry;
 	}
 	if (std::string why = legalize(*entry); !why.empty())
 		return why;
