@@ -24,6 +24,7 @@
 // Anything else is reported and refused.
 #include "lld/Common/Driver.h"
 #include "llvm/Analysis/ConstantFolding.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/BinaryFormat/MsgPackDocument.h"
 #include "llvm/Bitcode/BitcodeReader.h"
@@ -56,12 +57,14 @@
 #include "llvm/Transforms/Scalar/InferAddressSpaces.h"
 #include "llvm/Transforms/Scalar/SROA.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include "rtlib.h"   // kRtlib: rtlib.c as gfx1201 bitcode (build.sh)
 #include <array>
 #include <grp.h>
 #include <map>
+#include <set>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -611,6 +614,109 @@ static std::string linkRayQueries(Module &m) {
 			linked->eraseFromParent();
 	}
 	return "";
+}
+
+// simdgroup_matrix 8x8 (simdgroup_float8x8, _half8x8, _bfloat8x8): AIR passes a matrix as a <64 x T> of which a thread owns elements 0 and 1
+// (thread_elements() is an insertelement/extractelement of those): the matrix is spread over the 32 lanes as Apple's GPUs do (the layout of MLX's
+// steel_gemm): lane l holds row fm = (q & 4) + ((l / 2) % 4) and columns fn, fn + 1 with q = l / 4, fn = (q & 2) * 2 + (l % 2) * 2.
+// A load or store is each lane's two elements; a multiply-accumulate fetches the row of A and the two columns of B it needs from the lanes that
+// hold them (wave shuffles) and computes its two results in floats. Every lane of the wave takes part, as the simdgroup functions require.
+// The call's operands: load (ptr, extent, stride, origin), store (matrix, ptr, extent, stride, origin): element (r, c) is at
+// ptr[(origin.x + c) * stride.x + (origin.y + r) * stride.y] (a transposed access swaps strides and origin); init_filled/init_diag (value).
+// Null and `why` when it is not one this handles; the void ones answer a constant true.
+static Value *simdMatrix(IRBuilder<> &b, CallInst *c, StringRef name, std::string &why) {
+	Type *i32 = b.getInt32Ty();
+	auto *vt = dyn_cast<FixedVectorType>(c->getType()->isVoidTy() ? c->getArgOperand(0)->getType() : c->getType());
+	if (!vt || vt->getNumElements() != 64) {
+		why = "a matrix of another shape";
+		return nullptr;
+	}
+	Type *et = vt->getElementType();
+	const StringRef op = name.drop_front(strlen("simdgroup_matrix_8x8_")).split('.').first;
+	Value *lane = b.CreateIntrinsic(Intrinsic::amdgcn_mbcnt_lo, {}, {b.getInt32(-1), b.getInt32(0)});
+	Value *q = b.CreateLShr(lane, 2);
+	Value *fm = b.CreateAdd(b.CreateAnd(q, 4), b.CreateAnd(b.CreateLShr(lane, 1), 3));
+	Value *fn = b.CreateShl(b.CreateAdd(b.CreateAnd(q, 2), b.CreateAnd(lane, 1)), 1);
+	auto at = [&](Value *v, unsigned i) { return b.CreateExtractElement(v, b.getInt64(i)); };
+	auto pair = [&](Value *e0, Value *e1) {
+		return b.CreateInsertElement(b.CreateInsertElement(Constant::getNullValue(vt), e0, b.getInt64(0)), e1, b.getInt64(1));
+	};
+	auto vec2 = [&](Value *v, unsigned i) { return b.CreateExtractElement(v, b.getInt64(i)); };
+	// the address of element (row, column) of the 8x8 in ptr's memory
+	auto element = [&](Value *ptr, Value *stride, Value *origin, Value *row, Value *col) {
+		Type *i64 = b.getInt64Ty();
+		Value *x = b.CreateAdd(vec2(origin, 0), b.CreateZExt(col, i64)), *y = b.CreateAdd(vec2(origin, 1), b.CreateZExt(row, i64));
+		Value *index = b.CreateAdd(b.CreateMul(x, vec2(stride, 0)), b.CreateMul(y, vec2(stride, 1)));
+		return b.CreateGEP(et, ptr, index);
+	};
+	if (op == "init_filled")
+		return pair(c->getArgOperand(0), c->getArgOperand(0));
+	if (op == "init_diag") {
+		Value *zero = Constant::getNullValue(et), *x = c->getArgOperand(0);
+		return pair(b.CreateSelect(b.CreateICmpEQ(fm, fn), x, zero), b.CreateSelect(b.CreateICmpEQ(fm, b.CreateAdd(fn, b.getInt32(1))), x, zero));
+	}
+	if (op == "load") {
+		Value *ptr = c->getArgOperand(0), *stride = c->getArgOperand(2), *origin = c->getArgOperand(3);
+		Value *e0 = b.CreateLoad(et, element(ptr, stride, origin, fm, fn)), *e1 = b.CreateLoad(et, element(ptr, stride, origin, fm, b.CreateAdd(fn, b.getInt32(1))));
+		return pair(e0, e1);
+	}
+	if (op == "store") {
+		Value *m = c->getArgOperand(0), *ptr = c->getArgOperand(1), *stride = c->getArgOperand(3), *origin = c->getArgOperand(4);
+		b.CreateStore(at(m, 0), element(ptr, stride, origin, fm, fn));
+		b.CreateStore(at(m, 1), element(ptr, stride, origin, fm, b.CreateAdd(fn, b.getInt32(1))));
+		return ConstantInt::getTrue(b.getContext());
+	}
+	if (op == "multiply_accumulate") {
+		Type *f32 = b.getFloatTy();
+		auto toFloat = [&](Value *v) {
+			Type *t = v->getType();
+			return t->isFloatTy() ? v : t->isFloatingPointTy() ? b.CreateFPExt(v, f32) : b.CreateSIToFP(v, f32);
+		};
+		Value *A = c->getArgOperand(0), *B = c->getArgOperand(1), *C = c->getArgOperand(2);
+		Value *acc0 = toFloat(at(C, 0)), *acc1 = toFloat(at(C, 1));
+		// the lane that holds (row, column): the inverse of the layout above
+		auto laneOf = [&](Value *row, Value *col) {
+			Value *l = b.CreateAnd(b.CreateLShr(col, 1), 1);
+			l = b.CreateOr(l, b.CreateShl(b.CreateAnd(row, 3), 1));
+			l = b.CreateOr(l, b.CreateShl(b.CreateAnd(b.CreateLShr(col, 2), 1), 3));
+			return b.CreateOr(l, b.CreateShl(b.CreateAnd(b.CreateLShr(row, 2), 1), 4));
+		};
+		auto shuffle = [&](Value *v, Value *from) { return b.CreateIntrinsic(Intrinsic::amdgcn_wave_shuffle, {v->getType()}, {v, from}); };
+		// S7: a lane's two elements of a 16-bit matrix (half, bfloat) travel as ONE 32-bit shuffle (a ds_bpermute each), as floats after it;
+		// 32-bit elements (and integers) one shuffle each, as before. A's row needs element k of lane laneOf(fm, k), so one shuffle brings
+		// the k and k + 1 of an even k; B's two columns of row k come in one. 24 shuffles of an 8x8x8 multiply became 12.
+		static const int packMode = getenv("AIR2AMDGPU_S7") ? atoi(getenv("AIR2AMDGPU_S7")) : 1;   // bit 0: pack A's pairs (ggml mul_mm 36.7 -> 25.4 ms), bit 1: pack B's (slower on the card: 43 ms)
+		auto shufflePair = [&](Value *m, Value *from, Value *&x0, Value *&x1) {
+			Value *e0 = at(m, 0), *e1 = at(m, 1);
+			Type *t = e0->getType();
+			if ((t->isHalfTy() || t->isBFloatTy()) && (packMode >> (m == A ? 0 : 1) & 1)) {
+				Type *v2 = FixedVectorType::get(t, 2);
+				Value *packed = b.CreateInsertElement(b.CreateInsertElement(PoisonValue::get(v2), e0, b.getInt64(0)), e1, b.getInt64(1));
+				Value *got = b.CreateBitCast(shuffle(b.CreateBitCast(packed, b.getInt32Ty()), from), v2);
+				x0 = toFloat(b.CreateExtractElement(got, b.getInt64(0)));
+				x1 = toFloat(b.CreateExtractElement(got, b.getInt64(1)));
+			} else {
+				x0 = shuffle(toFloat(e0), from);
+				x1 = shuffle(toFloat(e1), from);
+			}
+		};
+		Value *aK = nullptr, *aK1 = nullptr;
+		for (unsigned k = 0; k < 8; k++) {
+			Value *aRow = nullptr;
+			if (k % 2 == 0)
+				shufflePair(A, laneOf(fm, b.getInt32(k)), aK, aK1);   // A[fm][k], A[fm][k + 1]
+			aRow = k & 1 ? aK1 : aK;
+			Value *bk0, *bk1;
+			shufflePair(B, laneOf(b.getInt32(k), fn), bk0, bk1);   // B[k][fn], B[k][fn + 1], from the lane that holds them
+			acc0 = b.CreateIntrinsic(Intrinsic::fma, {f32}, {aRow, bk0, acc0});
+			acc1 = b.CreateIntrinsic(Intrinsic::fma, {f32}, {aRow, bk1, acc1});
+		}
+		auto back = [&](Value *v) { return et->isFloatTy() ? v : et->isFloatingPointTy() ? b.CreateFPTrunc(v, et) : b.CreateFPToSI(v, et); };
+		return pair(back(acc0), back(acc1));
+	}
+	(void)i32;
+	why = std::string(op) + " is not supported yet";
+	return nullptr;
 }
 
 static std::string legalize(Function &k) {
@@ -1288,6 +1394,13 @@ static std::string legalize(Function &k) {
 			b.CreateFence(AtomicOrdering::AcquireRelease, ctx.getOrInsertSyncScopeID("agent"));
 		} else if (name.starts_with("get_sample_position.")) {   // ponytail: the pixel's centre, as [[sample_id]] is 0 (see there)
 			r = ConstantFP::get(c->getType(), 0.5);
+		} else if (name.starts_with("simdgroup_matrix_8x8_")) {   // (compute) the matrix spread over the lanes, see simdMatrix
+			std::string why;
+			Value *m = simdMatrix(b, c, name, why);
+			if (!m)
+				return f->getName().str() + ": " + why;
+			if (!c->getType()->isVoidTy())
+				r = m;
 		} else if (name == "discard_fragment") {   // fragment only: the lane is demoted, its export and writes are dropped
 			b.CreateIntrinsic(Intrinsic::amdgcn_wqm_demote, {}, {b.getFalse()});
 		} else if (name == "get_read_sampler") {
@@ -2117,6 +2230,15 @@ static std::string compile(Module &m, Function *entry, Function *air, bool pal, 
 	static const char *const w64Env = getenv("RDNA4_AIR2AMDGPU_WAVE64");
 	const bool wave32 = pal || !allowWave64 || hasRayQuery || waveOf32(*entry) || (w64Env && w64Env[0] && !atoi(w64Env));
 	std::unique_ptr<Module> m64 = wave32 ? nullptr : CloneModule(m);
+	// (diagnostic, the host tests of tools/metal/m3/test.sh) AIR2AMDGPU_ASM=<file>: the function's gfx1201 assembly as well
+	if (const char *asmPath = getenv("AIR2AMDGPU_ASM")) {
+		std::unique_ptr<Module> copy = CloneModule(m);
+		std::error_code ec;
+		raw_fd_ostream asmOut(asmPath, ec, sys::fs::OF_Text | sys::fs::OF_Append);   // appends: one run collects every kernel
+		legacy::PassManager ag;
+		if (!ec && !tm->addPassesToEmitFile(ag, asmOut, nullptr, CodeGenFileType::AssemblyFile))
+			ag.run(*copy);
+	}
 	{
 		raw_svector_ostream objectOut(object);
 		legacy::PassManager cg;

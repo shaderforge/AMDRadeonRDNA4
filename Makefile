@@ -275,6 +275,10 @@ package: metal-driver gadget
 metal-helper:
 	tools/metal/m3/build.sh helper
 
+# The translator's host tests (tools/metal/m3/test.sh): hand-written AIR kernels translated to gfx1201, their assembly checked. No GPU.
+metal-translator-test: metal-helper
+	bash tools/metal/m3/test.sh
+
 # A Vulkan application that is not ours: Khronos's vkcube with their loader and the manifest that tells the loader
 # where the driver of `make mesa` is (bin/vulkan/icd.d/), beside that driver in bin/ (userspace/vulkan/build-app.sh; fetches about 65 MB
 # into $(BUILD)/vk-app the first time; needs cmake). docs/todo-vulkantest.md has the commands.
