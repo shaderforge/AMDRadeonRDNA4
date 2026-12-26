@@ -1,7 +1,7 @@
 // Function pointers in compute kernels: visible function tables filled with the handles of a pipeline's linked functions. Several functions
 // and signatures, functions chosen per thread, a table changed between command buffers, one function in several entries, two tables in one
 // kernel, setFunctions:withRange: and the encoder's array setter, tables passed on to a function, kept by a command buffer and swapped
-// between dispatches of one encoder, pipelines without tables, and what is refused: a table in an argument buffer or a fragment function.
+// between dispatches of one encoder, pipelines without tables, a table in an argument buffer, a fragment function whose table is not bound.
 // Binary archives: one that holds the kernel without linked functions must not answer for the kernel with them. Results against the CPU's.
 //
 //   clang -arch x86_64 -mmacosx-version-min=13.0 -fobjc-arc -framework Metal -framework Foundation test/function-table-probe.m \
@@ -210,7 +210,7 @@ int main(void)
 		const BOOL ours = [NSStringFromClass([(id)device class]) hasPrefix:@"RDNA4MTL"];
 		check([device supportsFunctionPointers], @"the device supports function pointers");
 		if (ours)
-			check(![(id)device supportsFunctionPointersFromRender], @"but not in render stages");
+			check([(id)device supportsFunctionPointersFromRender], @"in render stages too");
 
 		// a pipeline without tables, plain and with functions it does not use
 		for (NSArray *linked in @[ @[], @[ @"add" ] ]) {
@@ -380,11 +380,11 @@ int main(void)
 			check(!late && picks(p, table(p, @[ @"add", @"sub" ]), 0, 2, @[ @"add", @"sub" ]), @"a pipeline made asynchronously, with a private function too");
 		}
 
-		// refused, with a reason
+		// (what a table in an argument buffer and in a fragment function gives: intersection-function-probe.mm)
 		if (ours) {
 			NSError *why = nil;
 			id p = [device newComputePipelineStateWithDescriptor:describe(@"inside", @[ @"add" ]) options:0 reflection:nil error:&why];
-			check(!p && [why.localizedDescription containsString:@"visible function table"], @"a table in an argument buffer is refused");
+			check(p && !why, @"a table in an argument buffer: a pipeline");
 			MTLRenderPipelineDescriptor *r = [MTLRenderPipelineDescriptor new];
 			r.vertexFunction = function(@"vs");
 			r.fragmentFunction = function(@"fs");
@@ -393,7 +393,6 @@ int main(void)
 			r.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
 			why = nil;
 			p = [device newRenderPipelineStateWithDescriptor:r error:&why];
-			// (this driver makes the pipeline all the same and leaves its draws out: Core Animation aborts when it gets none)
 			MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
 			td.usage = MTLTextureUsageRenderTarget, td.storageMode = MTLStorageModeShared;
 			id<MTLTexture> target = [device newTextureWithDescriptor:td];
@@ -419,7 +418,7 @@ int main(void)
 			BOOL untouched = YES;
 			for (int i = 0; p && i < 256; i++)
 				untouched &= pixels[i] == 0;
-			check(ended && untouched, @"a table of a fragment function: refused, or its draws left out");
+			check(ended && untouched, @"a fragment function whose table is not bound: its command buffer ends, zeros drawn");
 		}
 
 		// Undefined in Metal, nothing and zeros here (the kernel compares the index with the table's size before it reads an entry, and an
