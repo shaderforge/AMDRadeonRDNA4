@@ -144,6 +144,12 @@ otherwise). The newest version is on top. How versions and branches work is in `
   the compute queue, and a compacted structure had no room for a refit.
   Shaders can also ask an instance structure for its count and its instances' structures, use null structures, and read a query's settings
   back (`test/ray-structures-probe.m`, 0 of 69 cases wrong); such shaders were refused.
+- **Ray tracing is 1.7 to 3 times as fast.** Rays are tested against boxes by the card's ray accelerators, eight boxes at a time, and no longer
+  by the shader one by one. `test/ray-bench.m` on an RX 9070 XT, 131072 triangles, million rays a second: camera rays 3800 -> 6900 and random
+  ones 830 -> 2200 on a hilly surface, 550 -> 1020 and 184 -> 550 in a cloud. The triangle test, and so every hit, is the same as before.
+- **Rays find their instances by a tree.** They went through all of an instance structure's instances in turn. 2000 instances of a mesh, camera and
+  random rays: 52 -> 1130 and 41 -> 720 million a second with an intersector, 29 -> 1690 and 26 -> 870 with a query; 10 instances about twice
+  as fast. Structures are also built on several processor cores: 131072 triangles in 23 to 27 ms, 69 to 80 before.
 - **Intersection function tables, and function pointers in draws.** A ray's hits on boxes and on triangles that are not opaque are up to the
   functions a table has for them, with payloads, buffers and visible function tables of their own; from kernels, vertex and fragment
   functions, and with the tables in argument buffers. Visible function tables work in vertex and fragment functions too. The driver now says
@@ -295,6 +301,11 @@ otherwise). The newest version is on top. How versions and branches work is in `
   units, half the barriers, and the next step fetched while this one is multiplied. A 4096^3 product takes 1.05 ms on an RX 9070 XT,
   130 TFLOP/s, with all of it in the card's memory. Every layout and odd size is checked exactly (`test/gemmlib-probe.c`, 200 products;
   MLX's own, 96 of 96). `RDNA4_AIR2AMDGPU_GEMMLIB=0` (with `RDNA4_SHADER_CACHE=0`) turns it off.
+- **Compute kernels that ran out of registers get twice as many.** Every kernel was compiled for groups of up to 1024 threads, which leaves
+  a thread 96 registers, and one that needed more kept the rest in memory. Such a kernel is now compiled for groups of up to 512, and
+  once more, when it is first dispatched so, for larger ones (`test/large-groups-probe.m`). MLX's 32-bit products of two plain matrices
+  were up to four times slower than those with a transposed one, and are now as fast: 3.6 -> 6.6 TFLOP/s at 1024, 4.5 -> 13 at 2048 and
+  5.7 -> 15 at 4096 on an RX 9070 XT (`test/mlx-matmul.cpp`).
 - **Many more of MLX's kernels run.** Random numbers, products, quantized models' small and matrix-unit kernels, Winograd convolutions,
   scans and scatters were refused by the translator, which stopped the program. It now takes constant tables of any size, products and 8 and
   16-bit reductions over a SIMD group, quad-group functions, filled and rotated shuffles, matrix loads and stores, and float atomics. All

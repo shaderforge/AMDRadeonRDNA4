@@ -161,9 +161,11 @@ ptr payload, i64, i32 x 9, i1 accept any)` returning `{i32 type (1 triangle), fl
 <2 x float> barycentrics, i1}`, with `air.get_null_intersection_function_table()` for the table. The structure is a kernel argument
 `air.primitive_acceleration_structure` at a buffer location: an opaque pointer, so **the device chooses its format**.
 
-- The format (`src/gpubundle/driver/RDNA4MTLDevice.mm`, `src/gpubundle/helpers/air2amdgpu/rtlib.c`): a header, a BVH of 32-byte nodes in depth-first
-  order, each with the index after its subtree (its escape), and 48-byte triangles. The traversal is stackless (next node on a hit,
-  escape on a miss): kernels have no scratch memory for a stack.
+- The format (`src/gpubundle/driver/RDNA4MTLDevice.mm`, `src/gpubundle/helpers/air2amdgpu/rtlib.c`): a header, the card's own nodes of up to eight
+  boxes (`src/gpubundle/driver/RDNA4RayTree.h`; `image_bvh8_intersect_ray` tests a ray against all eight and sorts them), and leaves of
+  48-byte triangles, which the shader tests itself. Shaders have no scratch memory for a stack: it is eight registers, and a walk that
+  needs more goes back up through the nodes' parents. An instance structure has such a tree over its instances' boxes in the world; without a
+  box for every one (a structure not built yet) the shader goes through them in turn. (Until 2026-12-26: 32-byte nodes of one box, tested by the shader, without a stack.)
 - The build: `buildAccelerationStructure:descriptor:...` records a step the CPU runs at commit, from shared float3 vertex (and 16- or
   32-bit index) buffers: leaves of at most 4 triangles, median splits along the widest axis of the centres.
 - The translator (`air2amdgpu.cpp`): the acceleration structure argument is a buffer slot; `intersect.triangle_data` becomes a call of

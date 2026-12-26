@@ -17,14 +17,24 @@ typedef struct {
 	unsigned long long data;   // the primitive's own bytes, 0: none
 } RtHit;
 
+// Where a walk of a structure's nodes is (rtlib.c nextLeaf): node numbers as the card has them, kRtNone: none
+enum { kRtStack = 8 };
+typedef struct {
+	unsigned node, last, box;    // the next node, the one before it, and the last one that was not a leaf
+	unsigned lost;               // whether nodes fell off the stack's end
+	unsigned stack[kRtStack];    // the nodes still to visit, the next first
+} RtWalk;
+
 typedef struct {
 	RtHit candidate, committed;
 	float origin[3], direction[3], nearest;   // the ray as given (world space), and its minimum distance
 	float o[3], d[3];                         // the ray in the space of the instance being walked
 	unsigned mask, how;                       // RtHow
 	unsigned long long as, blas;              // the structure asked, and the primitive one being walked (0: the next instance's turn)
-	unsigned next, options;                   // the instance after it, its options
-	unsigned node, at, end;                   // the next node, and the leaf's primitives left
+	unsigned next, options;                   // the instance after it (without a tree over them), its options
+	RtWalk walk, instances;                   // the primitive structure's, and the one over the instances
+	unsigned at;                              // the leaf's next primitive, in 16 bytes from the structure's start (0: the next leaf's turn)
+	float farthest;                           // the ray's maximum distance as given
 	unsigned done;
 } RtQuery;
 
@@ -33,7 +43,13 @@ typedef struct {
 enum { kRtAny = 1, kRtCounterClockwise = 2, kRtCullShift = 2, kRtGeometryShift = 4, kRtOpacityShift = 7, kRtForcedShift = 9, kRtTypeShift = 11, kRtIdentityShift = 14 };
 
 // A primitive's last word: its flags, and above them where its data is, in 16 bytes from the structure's start (0: none)
-enum { kRtOpaque = 1, kRtBox = 2, kRtDataShift = 4 };
+enum { kRtOpaque = 1, kRtBox = 2, kRtLast = 4, kRtDataShift = 4 };   // kRtLast: its leaf's last
+
+// A structure's nodes are the card's own (image_bvh8_intersect_ray), 128 bytes each. A node's number: its place / 8, with its type in the
+// low bits: 5 a node of up to eight boxes, 0 a leaf of our primitives. The first is right after the structure's header.
+enum { kRtNodeBytes = 128, kRtBoxNode = 5, kRtRoot = kRtNodeBytes / 8 | kRtBoxNode };
+#define kRtNone 0xffffffffu
+#define kRtMagic 0x33534152u   // 'RAS3'
 
 // An instance's options (MTLAccelerationStructureInstanceOptions), in the top four bits of its structure's address
 enum { kRtNoCulling = 1, kRtInstanceCounterClockwise = 2, kRtInstanceOpaque = 4, kRtInstanceNonOpaque = 8, kRtOptionsShift = 60 };

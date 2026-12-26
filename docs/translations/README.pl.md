@@ -206,8 +206,8 @@ jednostki macierzowe (WMMA) 99 TFLOPS w FP16. Zobacz *Środowisko uruchomieniowe
 
 **Eksperymentalnie, od 0.5.10.** [MLX](https://github.com/ml-explore/mlx) firmy Apple, zbudowane dla x86_64 z włączonym backendem
 Metal (jedna linia w `CMakeLists.txt`), działa na urządzeniu Metal sterownika. Wszystkie 72 operacje, które sprawdza
-`test/mlx-ops.cpp`, dają poprawne wyniki, a liczby losowe (`mx.random`) działają. Mnożenie macierzy 4096x4096 osiąga około 14
-TFLOPS w FP32, a na jednostkach macierzowych karty 66 TFLOPS w FP16.
+`test/mlx-ops.cpp`, dają poprawne wyniki, a liczby losowe (`mx.random`) działają. Mnożenie macierzy 4096x4096 osiąga około 15
+TFLOPS w FP32, a na jednostkach macierzowych karty 63 TFLOPS w FP16.
 
 Te wyniki dotyczą wersji 0.6.0. W 0.5.11 mnożenie w FP32 działa z szybkością około 0.6 TFLOPS, a powtarzane może zawiesić kartę.
 BF16 też korzysta z jednostek macierzowych, a wśród sprawdzanych operacji są mnożenia macierzy skwantyzowanych. Dotąd testowano
@@ -587,6 +587,57 @@ GPL-2.0-or-later, a sterownik GOP na licencji BSD-2-Clause-Patent; reszta repozy
 
 Czym jest każdy katalog i plik źródłowy: [docs/index.md](../index.md). Notatki projektowe i pomiary parawirtualnego GPU są
 w `docs/m0-pvgpu.md` i `docs/m1-stream.md`, a natywnego sterownika Metal w `docs/native-metal-spike.md`.
+
+## Wydajność
+
+Zmierzono 2026-12-26 na gałęzi `next`, z której powstanie 0.6.0, na karcie RX 9070 XT z włączonym Resizable BAR, z procesorem
+Ryzen 7 9700X i systemem macOS Tahoe 26.6.2. Każda wartość to mediana z trzech przebiegów.
+
+**Punktem odniesienia w testach projektu jest Mac z Apple M5** (8-rdzeniowy GPU, 16 GB, macOS 26.5.2): testy Metal z `test/`
+uruchamiane są także na nim, a wyniki karty porównuje się z wynikami sterownika Apple. Tabele podają jego szybkość dla porównania.
+Jedno to karta graficzna do komputera stacjonarnego, drugie to GPU wbudowany w procesor, więc porównują one dwie maszyny, a nie
+dwa sterowniki.
+
+| Test | RX 9070 XT | Apple M5 |
+|---|---|---|
+| Mnożenie z dodawaniem w FP32 | 40 TFLOPS | 3.0 TFLOPS |
+| Program obliczeniowy czytający i zapisujący bufory po 4 MiB | 3250 GB/s | 299 GB/s |
+| Program obliczeniowy czytający i zapisujący bufory po 256 MiB | 573 GB/s | 130 GB/s |
+| Kopiowanie buforów po 4 MiB | 2200 GB/s | 300 GB/s |
+| Kopiowanie buforów po 256 MiB | 571 GB/s | 133 GB/s |
+| Wywołania rysowania: 1000 | 1.07 ms | 0.25 ms |
+| Wywołania rysowania: 10000 | 11.1 ms | 0.77 ms |
+| Budowa struktury przyspieszającej dla 131072 trójkątów | 25 ms | 3.9 ms |
+| Promienie na wzgórza ze 131072 trójkątów, z kamery | 6660 mln/s | 3950 mln/s |
+| Promienie na wzgórza ze 131072 trójkątów, w losowych kierunkach | 2090 mln/s | 2650 mln/s |
+| Promienie na 131072 rozproszone trójkąty, z kamery | 875 mln/s | 1570 mln/s |
+| Promienie na 131072 rozproszone trójkąty, w losowych kierunkach | 463 mln/s | 340 mln/s |
+| Promienie na 2000 kopii siatki, z kamery | 1130 mln/s | 1960 mln/s |
+| Promienie na 2000 kopii siatki, w losowych kierunkach | 719 mln/s | 1040 mln/s |
+
+Szybkości przesyłania liczą bajty odczytane i zapisane. M5 jest szybszy w wywołaniach rysowania, w budowie struktur
+przyspieszających i w czterech z sześciu testów promieni.
+
+| Gry na karcie | Wynik |
+|---|---|
+| vkQuake (MoltenVK), `timedemo demo1`, 1920x1080 | 138.5 fps |
+| vkQuake2, `timedemo` `demo1.dm2`, 5120x2880 | 250 fps |
+| OpenMW RTX, path tracing w Vulkanie, 1920x1080, liczony w 1280x720 | 117.8 fps |
+
+| MLX: Iloczyn macierzy | RX 9070 XT | Apple M5 |
+|---|---|---|
+| 1024x1024, FP32 | 6.4 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP32 | 13.1 TFLOPS | 2.8 TFLOPS |
+| 4096x4096, FP32 | 15.0 TFLOPS | 2.8 TFLOPS |
+| 1024x1024, FP16 | 14.1 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP16 | 39.4 TFLOPS | 2.9 TFLOPS |
+| 4096x4096, FP16 | 62.9 TFLOPS | 3.1 TFLOPS |
+
+Na karcie działało MLX 0.34.0. Na M5 działało MLX 0.32.1 w wersji budowanej przez Homebrew, bez programów dla akceleratorów
+neuronowych M5; wersji, która je ma, nie mierzono. Gdy jedna lub obie macierze są transponowane, FP32 osiąga na karcie od 7 do 18
+TFLOPS.
+
+Programy to `test/metal-bench.m`, `test/ray-bench.m` i `test/mlx-matmul.cpp`.
 
 ## Znane problemy
 

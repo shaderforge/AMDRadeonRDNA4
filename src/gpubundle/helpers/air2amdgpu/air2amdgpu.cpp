@@ -4277,15 +4277,36 @@ static std::string compile(Module &m, Function *entry, Function *air, bool pal, 
 		object.clear();
 		errors->first.clear();
 	}
-	{
-		raw_svector_ostream objectOut(object);
+	// A kernel for groups of up to 1024 threads has 96 VGPRs with LDS (192 without), so that all of a group's waves fit a CU at once. One that
+	// spills with those is compiled again for groups of up to RDNA4_AIR2AMDGPU_GROUPS (512: twice the VGPRs), and that kept if it spills less:
+	// MLX's f32 products of a matrix that is not transposed, 5.5 -> 15 TFLOP/s (2026-12-26). Only for a driver that says so, as it then has
+	// to keep larger groups from this code (RDNA4MTLDevice.mm's -forLargeGroups).
+	const char *const smaller = getenv("RDNA4_AIR2AMDGPU_GROUPS");
+	std::unique_ptr<Module> again = !pal && smaller && atoi(smaller) > 0 && atoi(smaller) < 1024 &&
+	                                        entry->getFnAttribute("amdgpu-flat-work-group-size").getValueAsString() == "1,1024" ? CloneModule(m) : nullptr;
+	const auto emit = [&](Module &from, SmallVectorImpl<char> &to) {
+		raw_svector_ostream objectOut(to);
 		legacy::PassManager cg;
 		if (tm->addPassesToEmitFile(cg, objectOut, nullptr, CodeGenFileType::ObjectFile))
-			return "this LLVM cannot emit an AMDGPU object";
-		cg.run(m);
-	}
+			return false;
+		cg.run(from);
+		return true;
+	};
+	if (!emit(m, object))
+		return "this LLVM cannot emit an AMDGPU object";
 	if (!errors->first.empty())
 		return "LLVM cannot compile it: " + errors->first;
+	if (again) {
+		std::string desc;
+		uint32_t scratch = 0, fewer = 0, rsrc1 = 0, props = 0;
+		if (kernelDesc(*entry, object, scratch, rsrc1, props, desc) && scratch) {
+			SmallVector<char, 0> roomy;
+			again->getFunction(entry->getName())->addFnAttr("amdgpu-flat-work-group-size", (Twine("1,") + smaller).str());
+			if (emit(*again, roomy) && errors->first.empty() && kernelDesc(*entry, roomy, fewer, rsrc1, props, desc) && fewer < scratch)
+				object = std::move(roomy);
+			errors->first.clear();
+		}
+	}
 	// A kernel that needs scratch (a local array not kept in registers, or spills): refused unless the driver says the kext runs them
 	// (RDNA4_ALLOW_SCRATCH, from the kext's RDNA4_FLAG_SCRATCH). A kext without the flag sizes scratch as WAVES waves in all, but the
 	// register counts them per shader engine: the kernel wrote past the buffer (a VM failure), the dispatches after it timed out and

@@ -133,7 +133,7 @@ macOS 的 OpenGL 4.1 运行在 Metal 之上（`AppleMetalOpenGLRenderer`），�
 
 ### 机器学习（MLX）
 
-**实验性功能，自 0.5.10 起。** Apple 的 [MLX](https://github.com/ml-explore/mlx) 在启用 Metal 后端（`CMakeLists.txt` 中的一行）并为 x86_64 构建后，可在驱动的 Metal 设备上运行。`test/mlx-ops.cpp` 检查的 72 种运算全部给出正确结果，随机数（`mx.random`）也可用。4096x4096 矩阵乘法在 FP32 下约为 14 TFLOPS，在 FP16 下使用显卡的矩阵单元可达 66 TFLOPS。
+**实验性功能，自 0.5.10 起。** Apple 的 [MLX](https://github.com/ml-explore/mlx) 在启用 Metal 后端（`CMakeLists.txt` 中的一行）并为 x86_64 构建后，可在驱动的 Metal 设备上运行。`test/mlx-ops.cpp` 检查的 72 种运算全部给出正确结果，随机数（`mx.random`）也可用。4096x4096 矩阵乘法在 FP32 下约为 15 TFLOPS，在 FP16 下使用显卡的矩阵单元可达 63 TFLOPS。
 
 以上结果针对 0.6.0。在 0.5.11 中，FP32 乘法约为 0.6 TFLOPS，反复运行可能使显卡挂起。BF16 同样使用矩阵单元，检查的运算中也包括量化矩阵乘法。目前只测试过单个运算，尚未测试语言模型之类的完整模型。
 
@@ -410,6 +410,50 @@ tools/vm/vm-opencore.sh --kext "$(make -s product-dir VMTEST=1)"/AMDRadeonRDNA4.
 ## 文档
 
 各目录和源文件的说明：[docs/index.md](../index.md)。半虚拟化 GPU 的设计笔记和测量数据位于 `docs/m0-pvgpu.md` 和 `docs/m1-stream.md`，原生 Metal 驱动的则位于 `docs/native-metal-spike.md`。
+
+## 性能
+
+于 2026-12-26 使用 `next` 分支（即将成为 0.6.0）测得，环境为启用 Resizable BAR 的 RX 9070 XT、Ryzen 7 9700X 和 macOS Tahoe 26.6.2。每个数值均为三次运行的中位数。
+
+**本项目的测试以一台 Apple M5 Mac 为参照**（8 核 GPU、16 GB、macOS 26.5.2）：`test/` 中的 Metal 测试也在它上面运行，显卡的结果会与 Apple 自家驱动的结果核对。表格同时列出它的速度以供比较。一个是台式机显卡，另一个是集成在处理器中的 GPU，因此比较的是两台机器，而不是两个驱动。
+
+| 测试 | RX 9070 XT | Apple M5 |
+|---|---|---|
+| FP32 乘加运算 | 40 TFLOPS | 3.0 TFLOPS |
+| 读写 4 MiB 缓冲区的计算内核 | 3250 GB/s | 299 GB/s |
+| 读写 256 MiB 缓冲区的计算内核 | 573 GB/s | 130 GB/s |
+| 复制 4 MiB 缓冲区 | 2200 GB/s | 300 GB/s |
+| 复制 256 MiB 缓冲区 | 571 GB/s | 133 GB/s |
+| 1000 次绘制调用 | 1.07 ms | 0.25 ms |
+| 10000 次绘制调用 | 11.1 ms | 0.77 ms |
+| 构建 131072 个三角形的加速结构 | 25 ms | 3.9 ms |
+| 射向由 131072 个三角形组成的山丘的光线, 从相机发出 | 6660 百万条/s | 3950 百万条/s |
+| 射向由 131072 个三角形组成的山丘的光线, 随机方向 | 2090 百万条/s | 2650 百万条/s |
+| 射向 131072 个分散三角形的光线, 从相机发出 | 875 百万条/s | 1570 百万条/s |
+| 射向 131072 个分散三角形的光线, 随机方向 | 463 百万条/s | 340 百万条/s |
+| 射向一个网格的 2000 份副本的光线, 从相机发出 | 1130 百万条/s | 1960 百万条/s |
+| 射向一个网格的 2000 份副本的光线, 随机方向 | 719 百万条/s | 1040 百万条/s |
+
+传输速率同时计入读取和写入的字节。M5 在绘制调用、构建加速结构以及六项光线测试中的四项上领先。
+
+| 显卡上的游戏 | 结果 |
+|---|---|
+| vkQuake (MoltenVK), `timedemo demo1`, 1920x1080 | 138.5 fps |
+| vkQuake2, `timedemo` `demo1.dm2`, 5120x2880 | 250 fps |
+| OpenMW RTX, Vulkan 路径追踪，1920x1080，以 1280x720 计算 | 117.8 fps |
+
+| MLX: 矩阵乘积 | RX 9070 XT | Apple M5 |
+|---|---|---|
+| 1024x1024, FP32 | 6.4 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP32 | 13.1 TFLOPS | 2.8 TFLOPS |
+| 4096x4096, FP32 | 15.0 TFLOPS | 2.8 TFLOPS |
+| 1024x1024, FP16 | 14.1 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP16 | 39.4 TFLOPS | 2.9 TFLOPS |
+| 4096x4096, FP16 | 62.9 TFLOPS | 3.1 TFLOPS |
+
+显卡运行的是 MLX 0.34.0。M5 运行的是 Homebrew 构建的 MLX 0.32.1，其中没有面向 M5 神经加速器的内核；未测量包含这些内核的构建。当一个或两个矩阵被转置时，FP32 在显卡上为 7 到 18 TFLOPS。
+
+所用程序为 `test/metal-bench.m`、`test/ray-bench.m` 和 `test/mlx-matmul.cpp`。
 
 ## 已知问题
 

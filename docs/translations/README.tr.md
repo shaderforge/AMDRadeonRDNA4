@@ -199,8 +199,8 @@ birimleri (WMMA) FP16'da 99 TFLOPS. Aşağıdaki *Hesaplama çalışma zamanı* 
 
 **Deneysel, 0.5.10'dan beri.** Apple'ın [MLX](https://github.com/ml-explore/mlx) kitaplığı, Metal arka ucu açık olarak x86_64 için
 derlendiğinde (`CMakeLists.txt` dosyasında tek satır), sürücünün Metal aygıtında çalışır. `test/mlx-ops.cpp` ile denetlenen 72
-işlemin hepsi doğru sonuç verir ve rastgele sayılar (`mx.random`) çalışır. 4096x4096 matris çarpımı FP32'de yaklaşık 14 TFLOPS,
-kartın matris birimlerinde FP16'da 66 TFLOPS hızında çalışır.
+işlemin hepsi doğru sonuç verir ve rastgele sayılar (`mx.random`) çalışır. 4096x4096 matris çarpımı FP32'de yaklaşık 15 TFLOPS,
+kartın matris birimlerinde FP16'da 63 TFLOPS hızında çalışır.
 
 Bu sonuçlar 0.6.0 içindir. 0.5.11'de FP32 çarpımı yaklaşık 0.6 TFLOPS hızında çalışır ve art arda yinelenmesi kartı
 kilitleyebilir. BF16 da matris birimlerini kullanır; denetlenen işlemler arasında nicemlenmiş (quantized) matris çarpımları da
@@ -574,6 +574,57 @@ BSD-2-Clause-Patent lisanslıdır; deponun geri kalanı BSD-3-Clause'dur.
 
 Her dizinin ve kaynak dosyanın ne olduğu: [docs/index.md](../index.md). Paravirtual GPU'nun tasarım notları ve ölçümleri
 `docs/m0-pvgpu.md` ve `docs/m1-stream.md` dosyalarında, yerel Metal sürücüsününkiler `docs/native-metal-spike.md` dosyasında.
+
+## Performans
+
+2026-12-26 tarihinde, 0.6.0 olacak `next` dalıyla, Resizable BAR açık bir RX 9070 XT, Ryzen 7 9700X ve macOS Tahoe 26.6.2 üzerinde
+ölçüldü. Her değer üç çalıştırmanın ortancasıdır.
+
+**Projenin testlerinde referans, Apple M5'li bir Mac'tir** (8 çekirdekli GPU, 16 GB, macOS 26.5.2): `test/` içindeki Metal
+testleri onda da çalıştırılır ve kartın sonuçları Apple'ın kendi sürücüsünün sonuçlarıyla karşılaştırılır. Tablolar karşılaştırma
+için onun hızını da verir. Biri masaüstü ekran kartı, öteki işlemciye gömülü bir GPU'dur; dolayısıyla tablolar iki sürücüyü değil,
+iki makineyi karşılaştırır.
+
+| Test | RX 9070 XT | Apple M5 |
+|---|---|---|
+| FP32'de çarpma ve toplama | 40 TFLOPS | 3.0 TFLOPS |
+| 4 MiB arabellekleri okuyup yazan bir çekirdek | 3250 GB/s | 299 GB/s |
+| 256 MiB arabellekleri okuyup yazan bir çekirdek | 573 GB/s | 130 GB/s |
+| 4 MiB arabelleklerin kopyalanması | 2200 GB/s | 300 GB/s |
+| 256 MiB arabelleklerin kopyalanması | 571 GB/s | 133 GB/s |
+| 1000 çizim çağrısı | 1.07 ms | 0.25 ms |
+| 10000 çizim çağrısı | 11.1 ms | 0.77 ms |
+| 131072 üçgenin hızlandırma yapısının kurulması | 25 ms | 3.9 ms |
+| 131072 üçgenlik tepelere ışınlar, kameradan | 6660 milyon/sn | 3950 milyon/sn |
+| 131072 üçgenlik tepelere ışınlar, rastgele yönlerde | 2090 milyon/sn | 2650 milyon/sn |
+| 131072 dağınık üçgene ışınlar, kameradan | 875 milyon/sn | 1570 milyon/sn |
+| 131072 dağınık üçgene ışınlar, rastgele yönlerde | 463 milyon/sn | 340 milyon/sn |
+| Bir ağın 2000 kopyasına ışınlar, kameradan | 1130 milyon/sn | 1960 milyon/sn |
+| Bir ağın 2000 kopyasına ışınlar, rastgele yönlerde | 719 milyon/sn | 1040 milyon/sn |
+
+Aktarım hızları okunan ve yazılan baytları birlikte sayar. M5, çizim çağrılarında, hızlandırma yapılarının kurulmasında ve altı
+ışın testinin dördünde öndedir.
+
+| Kartta oyunlar | Sonuç |
+|---|---|
+| vkQuake (MoltenVK), `timedemo demo1`, 1920x1080 | 138.5 fps |
+| vkQuake2, `timedemo` `demo1.dm2`, 5120x2880 | 250 fps |
+| OpenMW RTX, Vulkan'da path tracing, 1920x1080, 1280x720'de hesaplanır | 117.8 fps |
+
+| MLX: Matris çarpımı | RX 9070 XT | Apple M5 |
+|---|---|---|
+| 1024x1024, FP32 | 6.4 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP32 | 13.1 TFLOPS | 2.8 TFLOPS |
+| 4096x4096, FP32 | 15.0 TFLOPS | 2.8 TFLOPS |
+| 1024x1024, FP16 | 14.1 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP16 | 39.4 TFLOPS | 2.9 TFLOPS |
+| 4096x4096, FP16 | 62.9 TFLOPS | 3.1 TFLOPS |
+
+Kartta MLX 0.34.0 çalıştı. M5'te MLX 0.32.1, Homebrew'un derlediği haliyle, M5'in sinirsel hızlandırıcılarına yönelik çekirdekler
+olmadan çalıştı; bunları içeren bir derleme ölçülmedi. Matrislerden biri veya ikisi devrik olduğunda FP32 kartta 7 ile 18 TFLOPS
+arasında çalışır.
+
+Programlar: `test/metal-bench.m`, `test/ray-bench.m` ve `test/mlx-matmul.cpp`.
 
 ## Bilinen sorunlar
 

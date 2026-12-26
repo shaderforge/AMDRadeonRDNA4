@@ -199,8 +199,8 @@ TFLOPS i FP16. Se *Compute-runtime* nedenfor.
 
 **Eksperimentelt, siden 0.5.10.** Apples [MLX](https://github.com/ml-explore/mlx), bygget til x86_64 med Metal-backenden slået til
 (én linje i dens `CMakeLists.txt`), kører på driverens Metal-enhed. Alle 72 operationer, som `test/mlx-ops.cpp` kontrollerer,
-giver de rigtige resultater, og tilfældige tal (`mx.random`) virker. En matrixmultiplikation på 4096x4096 kører med omkring 14
-TFLOPS i FP32 og, på kortets matrixenheder, med 66 TFLOPS i FP16.
+giver de rigtige resultater, og tilfældige tal (`mx.random`) virker. En matrixmultiplikation på 4096x4096 kører med omkring 15
+TFLOPS i FP32 og, på kortets matrixenheder, med 63 TFLOPS i FP16.
 
 Disse resultater gælder 0.6.0. I 0.5.11 kører FP32-multiplikationen med omkring 0.6 TFLOPS, og gentages den, kan kortet hænge.
 BF16 bruger også matrixenhederne, og kvantiserede matrixmultiplikationer er blandt de kontrollerede operationer. Indtil nu er kun
@@ -571,6 +571,56 @@ BSD-2-Clause-Patent; resten af repositoriet er BSD-3-Clause.
 
 Hvad hver mappe og kildefil er: [docs/index.md](../index.md). Designnoterne og målingerne for den paravirtuelle GPU står i
 `docs/m0-pvgpu.md` og `docs/m1-stream.md`, dem for den native Metal-driver i `docs/native-metal-spike.md`.
+
+## Ydelse
+
+Målt 2026-12-26 med grenen `next`, som bliver til 0.6.0, på et RX 9070 XT med Resizable BAR slået til, en Ryzen 7 9700X og macOS
+Tahoe 26.6.2. Hvert tal er medianen af tre kørsler.
+
+**En Mac med Apple M5 er referencen i projektets test** (GPU med 8 kerner, 16 GB, macOS 26.5.2): Metal-testene i `test/` køres
+også på den, og kortets resultater sammenlignes med dem fra Apples egen driver. Tabellerne viser dens hastighed til sammenligning.
+Det ene er et grafikkort til stationære computere og det andet en GPU indbygget i processoren, så de sammenligner de to maskiner,
+ikke de to drivere.
+
+| Test | RX 9070 XT | Apple M5 |
+|---|---|---|
+| Multiplikation med addition i FP32 | 40 TFLOPS | 3.0 TFLOPS |
+| En kerne, der læser og skriver buffere på 4 MiB | 3250 GB/s | 299 GB/s |
+| En kerne, der læser og skriver buffere på 256 MiB | 573 GB/s | 130 GB/s |
+| Kopiering af buffere på 4 MiB | 2200 GB/s | 300 GB/s |
+| Kopiering af buffere på 256 MiB | 571 GB/s | 133 GB/s |
+| 1000 tegnekald | 1.07 ms | 0.25 ms |
+| 10000 tegnekald | 11.1 ms | 0.77 ms |
+| Bygning af accelerationsstrukturen for 131072 trekanter | 25 ms | 3.9 ms |
+| Stråler mod bakker af 131072 trekanter, fra et kamera | 6660 millioner/s | 3950 millioner/s |
+| Stråler mod bakker af 131072 trekanter, i tilfældige retninger | 2090 millioner/s | 2650 millioner/s |
+| Stråler mod 131072 spredte trekanter, fra et kamera | 875 millioner/s | 1570 millioner/s |
+| Stråler mod 131072 spredte trekanter, i tilfældige retninger | 463 millioner/s | 340 millioner/s |
+| Stråler mod 2000 kopier af et net, fra et kamera | 1130 millioner/s | 1960 millioner/s |
+| Stråler mod 2000 kopier af et net, i tilfældige retninger | 719 millioner/s | 1040 millioner/s |
+
+Overførselshastighederne tæller både læste og skrevne byte. M5 er hurtigere til tegnekald, til at bygge accelerationsstrukturer og
+i fire af de seks stråletest.
+
+| Spil på kortet | Resultat |
+|---|---|
+| vkQuake (MoltenVK), `timedemo demo1`, 1920x1080 | 138.5 fps |
+| vkQuake2, `timedemo` `demo1.dm2`, 5120x2880 | 250 fps |
+| OpenMW RTX, path tracing i Vulkan, 1920x1080, beregnet i 1280x720 | 117.8 fps |
+
+| MLX: Matrixprodukt | RX 9070 XT | Apple M5 |
+|---|---|---|
+| 1024x1024, FP32 | 6.4 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP32 | 13.1 TFLOPS | 2.8 TFLOPS |
+| 4096x4096, FP32 | 15.0 TFLOPS | 2.8 TFLOPS |
+| 1024x1024, FP16 | 14.1 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP16 | 39.4 TFLOPS | 2.9 TFLOPS |
+| 4096x4096, FP16 | 62.9 TFLOPS | 3.1 TFLOPS |
+
+Kortet kørte MLX 0.34.0. M5 kørte MLX 0.32.1, som Homebrew bygger det, uden kernerne til M5's neurale acceleratorer; et build, der
+har dem, er ikke målt. Når en eller begge matricer er transponeret, kører FP32 med 7 til 18 TFLOPS på kortet.
+
+Programmerne er `test/metal-bench.m`, `test/ray-bench.m` og `test/mlx-matmul.cpp`.
 
 ## Kendte problemer
 

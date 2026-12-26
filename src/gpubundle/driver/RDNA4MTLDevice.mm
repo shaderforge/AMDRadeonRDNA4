@@ -85,6 +85,7 @@
 #include <atomic>
 #include <libproc.h>
 #include <mutex>
+#include <optional>
 #include <condition_variable>
 #include <chrono>
 #include <sys/sysctl.h>
@@ -231,6 +232,7 @@ static void statReport(void)
 #include "RDNA4XR.h"
 #include "rtquery.h"
 #include "RDNA4Patches.h"
+#include "RDNA4RayTree.h"
 #include "RDNA4MeshGrid.h"
 #include "pm4.hpp"
 #include "gfx12tri.h"
@@ -5232,145 +5234,11 @@ RDNA4_ANSWER_MISSING
 
 // ---- acceleration structures (gate 5)
 
-// The device's own format, which src/gpubundle/helpers/air2amdgpu/rtlib.c traverses and describes: a header, the nodes depth first, the
-// primitives (triangles and boxes) and their data. Built by the CPU, as a command buffer's step: rtPrimitives() writes the vertices (a
-// box as its corners lo, hi, lo), rtBuild() splits them by their boxes, and -build: then turns each triangle into its edges in place.
-typedef struct { float lo[3]; uint32_t escape; float hi[3]; uint32_t tris; } RtNode;
-typedef struct { float v[9]; uint32_t prim, geom, flags; } RtTri;   // v0, e1, e2 once built (rtlib.c reads them so); flags: rtquery.h's
-enum { kRtHeader = 16, kRtLeaf = 4 };
-
-static uint64_t rtBytes(uint64_t primitives, uint64_t data, uint64_t geometries)
-{
-	return kRtHeader + sizeof(RtNode) * (2 * primitives + 1) + sizeof(RtTri) * primitives + data + 4 * geometries;
-}
-static uint64_t rtInstanceBytes(uint64_t instances) { return kRtHeader + 4 * kRtInstanceWords * instances; }
-
 static uint64_t rtDataStride(MTLAccelerationStructureGeometryDescriptor *g)
 {
 	if (@available(macOS 13.0, *))
 		return g.primitiveDataBuffer ? (g.primitiveDataElementSize + 15) & ~15ull : 0;
 	return 0;
-}
-
-static int gRtAxis;   // ponytail: qsort's axis; builds run one at a time (synchronous commit)
-static int rtCompare(const void *a, const void *b)
-{
-	const RtTri *x = (const RtTri *)a, *y = (const RtTri *)b;
-	const float cx = x->v[gRtAxis] + x->v[3 + gRtAxis] + x->v[6 + gRtAxis], cy = y->v[gRtAxis] + y->v[3 + gRtAxis] + y->v[6 + gRtAxis];
-	return cx < cy ? -1 : cx > cy;
-}
-
-// Half the surface area of a box (the SAH's measure; the factor does not change which split is cheapest).
-static float rtArea(const float lo[3], const float hi[3])
-{
-	const float x = hi[0] - lo[0], y = hi[1] - lo[1], z = hi[2] - lo[2];
-	return x * y + y * z + z * x;
-}
-
-// Where tris[first, first + count) split by the surface area heuristic over kBins bins of their centres along each axis: the number that
-// goes left (they are moved there), or 0 when no bin boundary separates them. The median split this replaced gave Quake's levels loose
-// boxes, and MetalQuake's ray-traced world took 3 ms a draw at 5120x2880 (2026-11-24).
-static uint32_t rtSplitSah(RtTri *tris, uint32_t first, uint32_t count, const float clo[3], const float chi[3])
-{
-	enum { kBins = 16 };
-	int bestAxis = -1;
-	uint32_t bestBin = 0;
-	float bestCost = INFINITY;
-	for (int a = 0; a < 3; a++) {
-		const float extent = chi[a] - clo[a];
-		if (!(extent > 0))
-			continue;
-		struct { uint32_t n; float lo[3], hi[3]; } bin[kBins];
-		for (int b = 0; b < kBins; b++) {
-			bin[b].n = 0;
-			for (int k = 0; k < 3; k++)
-				bin[b].lo[k] = INFINITY, bin[b].hi[k] = -INFINITY;
-		}
-		for (uint32_t i = first; i < first + count; i++) {
-			const float c = tris[i].v[a] + tris[i].v[3 + a] + tris[i].v[6 + a];
-			const int b = MIN((int)((c - clo[a]) / extent * kBins), kBins - 1);
-			bin[b].n++;
-			for (int v = 0; v < 3; v++)
-				for (int k = 0; k < 3; k++)
-					bin[b].lo[k] = fminf(bin[b].lo[k], tris[i].v[3 * v + k]), bin[b].hi[k] = fmaxf(bin[b].hi[k], tris[i].v[3 * v + k]);
-		}
-		// the right side's cost for each boundary, swept from the right; then the left side's, swept from the left
-		float rightCost[kBins];
-		uint32_t n = 0;
-		float lo[3] = { INFINITY, INFINITY, INFINITY }, hi[3] = { -INFINITY, -INFINITY, -INFINITY };
-		for (int b = kBins - 1; b > 0; b--) {
-			n += bin[b].n;
-			for (int k = 0; k < 3; k++)
-				lo[k] = fminf(lo[k], bin[b].lo[k]), hi[k] = fmaxf(hi[k], bin[b].hi[k]);
-			rightCost[b] = n ? n * rtArea(lo, hi) : 0;
-		}
-		n = 0;
-		for (int k = 0; k < 3; k++)
-			lo[k] = INFINITY, hi[k] = -INFINITY;
-		for (int b = 0; b < kBins - 1; b++) {
-			n += bin[b].n;
-			for (int k = 0; k < 3; k++)
-				lo[k] = fminf(lo[k], bin[b].lo[k]), hi[k] = fmaxf(hi[k], bin[b].hi[k]);
-			if (!n || n == count)
-				continue;
-			const float cost = n * rtArea(lo, hi) + rightCost[b + 1];
-			if (cost < bestCost)
-				bestCost = cost, bestAxis = a, bestBin = (uint32_t)b;
-		}
-	}
-	if (bestAxis < 0)
-		return 0;
-	// in place: those in bins 0..bestBin to the front
-	const float extent = chi[bestAxis] - clo[bestAxis];
-	uint32_t left = first;
-	for (uint32_t i = first; i < first + count; i++) {
-		const float c = tris[i].v[bestAxis] + tris[i].v[3 + bestAxis] + tris[i].v[6 + bestAxis];
-		if ((uint32_t)MIN((int)((c - clo[bestAxis]) / extent * kBins), kBins - 1) <= bestBin) {
-			const RtTri t = tris[left];
-			tris[left++] = tris[i];
-			tris[i] = t;
-		}
-	}
-	return left - first;
-}
-
-// The subtree of tris[first, first + count) from nodes[*used] on, depth first; leaves of at most kRtLeaf triangles, split by the surface
-// area heuristic (rtSplitSah), or at the median of the widest axis of their centres where no bin boundary separates them or below depth
-// 48 (the median keeps the recursion shallow on a secondary thread's stack whatever the geometry).
-static void rtBuild(RtTri *tris, uint32_t first, uint32_t count, RtNode *nodes, uint32_t *used, uint32_t depth)
-{
-	RtNode *n = &nodes[(*used)++];
-	float clo[3] = { INFINITY, INFINITY, INFINITY }, chi[3] = { -INFINITY, -INFINITY, -INFINITY };
-	for (int a = 0; a < 3; a++) {
-		n->lo[a] = INFINITY;
-		n->hi[a] = -INFINITY;
-	}
-	for (uint32_t i = first; i < first + count; i++)
-		for (int a = 0; a < 3; a++) {
-			const float c = tris[i].v[a] + tris[i].v[3 + a] + tris[i].v[6 + a];
-			clo[a] = fminf(clo[a], c);
-			chi[a] = fmaxf(chi[a], c);
-			for (int k = 0; k < 3; k++) {
-				n->lo[a] = fminf(n->lo[a], tris[i].v[3 * k + a]);
-				n->hi[a] = fmaxf(n->hi[a], tris[i].v[3 * k + a]);
-			}
-		}
-	if (count <= kRtLeaf) {
-		n->tris = first << 4 | count;
-		n->escape = *used;
-		return;
-	}
-	uint32_t left = depth < 48 ? rtSplitSah(tris, first, count, clo, chi) : 0;
-	if (!left) {
-		gRtAxis = chi[1] - clo[1] > chi[0] - clo[0] ? 1 : 0;
-		gRtAxis = chi[2] - clo[2] > chi[gRtAxis] - clo[gRtAxis] ? 2 : gRtAxis;
-		qsort(tris + first, count, sizeof(RtTri), rtCompare);
-		left = count / 2;
-	}
-	rtBuild(tris, first, left, nodes, used, depth + 1);
-	rtBuild(tris, first + left, count - left, nodes, used, depth + 1);
-	n->tris = 0;
-	n->escape = *used;
 }
 
 // What a build reads of a buffer from an offset on: the CPU's view, or `staged`, a copy out of the card's memory. Nil: *why says it.
@@ -5536,6 +5404,26 @@ static NSError *rtPrimitives(MTLPrimitiveAccelerationStructureDescriptor *d, NSM
 	return nil;
 }
 
+// The boxes of the primitive structures built so far (lo, hi; lo above hi: empty), by their addresses, which is all an instance built from a
+// resource ID has of its structure
+struct RtBox { float v[6]; };
+static std::mutex gRtBoxLock;
+static std::unordered_map<uint64_t, RtBox> gRtBoxes;
+static std::optional<RtBox> rtBoxOf(uint64_t address)
+{
+	std::lock_guard<std::mutex> hold(gRtBoxLock);
+	const auto at = gRtBoxes.find(address);
+	return at == gRtBoxes.end() ? std::nullopt : std::optional<RtBox>(at->second);
+}
+static void rtSetBox(uint64_t address, std::optional<RtBox> box)
+{
+	std::lock_guard<std::mutex> hold(gRtBoxLock);
+	if (box)
+		gRtBoxes[address] = *box;
+	else
+		gRtBoxes.erase(address);
+}
+
 @interface RDNA4MTLAccelerationStructure : NSObject <MTLAccelerationStructure>
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device size:(NSUInteger)size;
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device memory:(RDNA4MTLBuffer *)memory;
@@ -5560,6 +5448,12 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 	_device = device;
 	_memory = memory;
 	return self;
+}
+
+- (void)dealloc
+{
+	if (_memory)
+		rtSetBox(_memory.gpuAddress, std::nullopt);   // (another structure may get the address)
 }
 
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device size:(NSUInteger)size
@@ -5594,6 +5488,7 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 	const uint8_t *from = cpuOf(source.memory) ? (const uint8_t *)cpuOf(source.memory) : rtInput(source.memory, 0, source.used, staged, &why);
 	why = from ? [self wrote:from bytes:source.used] : why;
 	_compacted = source.compacted;
+	rtSetBox(_memory.gpuAddress, why ? std::nullopt : rtBoxOf(source.memory.gpuAddress));
 	return why;
 }
 
@@ -5621,6 +5516,8 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 	if (!cpuOf(_memory))
 		own.resize(bytes);
 	uint32_t *head = own.empty() ? (uint32_t *)cpuOf(_memory) : (uint32_t *)own.data();
+	std::vector<RtTri> boxes;   // of the instances a ray can meet, in the world
+	BOOL whole = YES;           // whether each has one: a structure not built yet has none, and without all of them there is no tree
 	for (NSUInteger i = 0; i < count; i++) {
 		// the transform, then options, mask, function table offset and: a structure's index[, a user ID], or a user ID and a structure's resource ID
 		const uint8_t *inst = instBase + i * stride;
@@ -5651,6 +5548,10 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 				rec[4 * r + k] = inv[r][k];
 			rec[4 * r + 3] = -(inv[r][0] * a[0][3] + inv[r][1] * a[1][3] + inv[r][2] * a[2][3]);
 		}
+		if (const std::optional<RtBox> box = rtBoxOf(blas); !box)
+			whole = NO;
+		else if (box->v[0] <= box->v[3])
+			boxes.push_back(rtWorldBox(a, box->v, (uint32_t)i));   // (else it has nothing to meet)
 		blas |= (uint64_t)(word[0] & 15) << kRtOptionsShift;
 		memcpy(rec + 12, &blas, 8);
 		((uint32_t *)rec)[14] = word[1];
@@ -5660,6 +5561,8 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 	head[0] = 0x32534152u;   // 'RAS2'
 	head[1] = (uint32_t)count;
 	head[2] = head[3] = 0;
+	if (whole && !boxes.empty())
+		rtInstanceTree(head, (uint32_t)count, boxes);
 	return [self wrote:(const uint8_t *)head bytes:bytes];
 }
 
@@ -5705,30 +5608,30 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 	if (!cpuOf(_memory))
 		own.resize(room);
 	uint32_t *head = own.empty() ? (uint32_t *)cpuOf(_memory) : (uint32_t *)own.data();
-	RtNode *nodes = (RtNode *)(head + 4);
 	RtTri *rtTris = (RtTri *)tris.mutableBytes;
 	uint32_t used = 0;
+	std::vector<RtNode> two(2 * (size_t)count + 1);
 	if (count)
-		rtBuild(rtTris, 0, count, nodes, &used, 0);
-	const uint64_t dataAt = kRtHeader + (uint64_t)used * sizeof(RtNode) + tris.length;   // (all of them whole 16 bytes)
-	for (uint32_t i = 0; i < count; i++) {
-		if (rtTris[i].flags >> kRtDataShift)   // its place in the data + 1, now from the structure's start
-			rtTris[i].flags += (uint32_t)(dataAt / 16 - 1) << kRtDataShift;
+		rtBuild(rtTris, 0, count, two.data());
+	for (uint32_t i = 0; i < count; i++)
 		for (int k = 0; k < 3; k++) {
 			if (!(rtTris[i].flags & kRtBox))
 				rtTris[i].v[3 + k] -= rtTris[i].v[k];
 			rtTris[i].v[6 + k] -= rtTris[i].v[k];   // (a box's: 0)
 		}
-	}
-	memcpy(nodes + used, tris.bytes, tris.length);
+	const uint64_t dataAt = count ? rtPrimitiveTree(two.data(), rtTris, (uint8_t *)head, &used) : kRtHeader;
 	memcpy((uint8_t *)head + dataAt, data.bytes, data.length);
-	head[0] = 0x31534152u;   // 'RAS1'
+	head[0] = kRtMagic;
 	head[1] = used;
 	head[2] = count;
 	uint32_t *functions = head + (head[3] = (uint32_t)((dataAt + data.length) / 4));   // (a structure this large does not fit the card)
 	for (MTLAccelerationStructureGeometryDescriptor *g in d.geometryDescriptors)
 		*functions++ = (uint32_t)g.intersectionFunctionTableOffset;
 	why = [self wrote:(const uint8_t *)head bytes:(uint8_t *)functions - (uint8_t *)head];
+	RtBox box = { { INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY } };
+	if (count)
+		memcpy(box.v, two[0].lo, 12), memcpy(box.v + 3, two[0].hi, 12);
+	rtSetBox(_memory.gpuAddress, why ? std::nullopt : std::optional<RtBox>(box));
 	if (d.usage & MTLAccelerationStructureUsageRefit)   // (a refit is a build afresh, which may need more nodes)
 		_compacted = room;
 	return why;
@@ -6121,7 +6024,8 @@ static NSError *translateFunctionNow(id<MTLFunction> function, NSArray<id<MTLFun
 // What a fragment function's translation takes from its render pipeline (RDNA4_AIR2AMDGPU_ALPHA, part of a translation's keys): alpha to one,
 // and alpha to coverage of several samples where the alpha is not MRT0's: with alpha to one, several attachments (drawn one at a time) or no
 // attachment 0. 0 for nearly every pipeline, and for every other stage.
-enum { kAlphaToOne = 1, kAlphaInZ = 2 };
+enum { kAlphaToOne = 1, kAlphaInZ = 2,
+       kLargeGroups = 4 };   // (in the same place, a kernel's: for groups of up to 1024 threads whatever it spills, -forLargeGroups)
 static unsigned alphaOf(MTLRenderPipelineDescriptor *desc)
 {
 	BOOL inZ = desc.alphaToOneEnabled || desc.colorAttachments[0].pixelFormat == MTLPixelFormatInvalid;
@@ -6184,7 +6088,8 @@ static bool kextRunsScratch(rdna4_t *gpu)
 
 // What the translator is told besides the function (and part of a translation's cache key): bit 0 RDNA4_AIR2AMDGPU_MRT, an OpenGL pipeline's
 // shader (`stage`) exporting all its colour targets at once (record "MRTS"; RDNA4_MRT=0: none does), bit 1 RDNA4_ALLOW_SCRATCH, a kernel's
-// scratch when the kext runs those (draws have their own scratch ring, gfxScratch); from bit 2 RDNA4_AIR2AMDGPU_ALPHA (alphaOf)
+// scratch when the kext runs those (draws have their own scratch ring, gfxScratch); from bit 2 RDNA4_AIR2AMDGPU_ALPHA (alphaOf), and bit 4 not
+// RDNA4_AIR2AMDGPU_GROUPS (kLargeGroups)
 static unsigned translatorEnv(NSData *stage, unsigned alpha, rdna4_t *gpu)
 {
 	static const char *const mrt = getenv("RDNA4_MRT");
@@ -6413,8 +6318,11 @@ static NSError *translateFunctionNow(id<MTLFunction> function, NSArray<id<MTLFun
 			environment.push_back(together);
 		if (withScratch)
 			environment.push_back(scratchOk);
-		if (alpha)
-			environment.push_back(alpha == kAlphaToOne ? toOne : alpha == kAlphaInZ ? inZ : both);
+		if (alpha & 3)
+			environment.push_back((alpha & 3) == kAlphaToOne ? toOne : (alpha & 3) == kAlphaInZ ? inZ : both);
+		static char smaller[] = "RDNA4_AIR2AMDGPU_GROUPS=512";
+		if (!(alpha & kLargeGroups))
+			environment.push_back(smaller);
 		environment.push_back(NULL);
 		// Without the app's exception ports: a translator that crashes is a function that did not translate, not the app's crash. A
 		// child inherits its parent's task exception ports, and a game's crash handler (Crashpad) took each translator abort
@@ -6698,6 +6606,8 @@ enum RDNA4IndexKind { kIndexTriSeq = 1, kIndexQuadSeq = 2, kIndexTri16 = 4, kInd
 @property (readonly) uint32_t textures;   // how many its table holds: 16, or its highest index + 1
 @property (readonly) BOOL textureHandles;   // and it reads their handles (RDNA4_MTLC_KERNEL_TEXTURE_HANDLES)
 @property BOOL supportIndirectCommandBuffers;   // as its descriptor asked (any can be replayed: RDNA4MTLIndirectCommandBuffer)
+@property (readonly) NSUInteger mostThreads;    // the largest group whose registers fit a CU at once: a larger one never starts
+- (RDNA4MTLComputePipeline *)forLargeGroups;    // the same kernel for groups past mostThreads, nil: none
 - (NSError *)ensureLoaded;
 @end
 
@@ -6887,17 +6797,20 @@ static std::vector<__unsafe_unretained RDNA4MTLComputePipeline *> &gLoadedComput
 	NSArray<id<MTLFunction>> *_linked;   // (their numbers in a visible function table: 1 .., in this order)
 	NSArray *_libraries;                 // the RDNA4MTLDynamicLibrary its functions import from
 	id<MTLFunction> _function;
+	BOOL _large;                         // it is another's -forLargeGroups
+	RDNA4MTLComputePipeline *_forLarge;
 }
 - (MTLResourceID)gpuResourceID { return stateHandle(self); }   // (for a shader's compute_command)
 
 // Translate `function`, with what is linked into it (`linked`: linkedFunctions, then importedLibraries; MPS's depthwise convolution calls its
 // steps through private functions), and load its code object; nil and *error on failure.
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device function:(id<MTLFunction>)function linked:(NSArray<id<MTLFunction>> *)linked
-                         error:(NSError **)error
+                         large:(BOOL)large error:(NSError **)error
 {
 	if (!(self = [super init]))
 		return nil;
 	_device = device;
+	_large = large;
 	_indicesOnly = [function.name isEqualToString:@"fixIndexBuffer"];
 	_functionName = function.name;
 	// (the dynamic libraries among them apart: the translator does not number them)
@@ -6910,6 +6823,29 @@ static std::vector<__unsafe_unretained RDNA4MTLComputePipeline *> &gLoadedComput
 	if (why && error)
 		*error = why;
 	return why ? nil : self;
+}
+
+// A SIMD has 1536 VGPRs for waves of 32 (768 of a wave of 64's), given out in 24s (12s), and 16 waves at most; a group has the two SIMDs of a
+// CU, or a WGP's four without LDS (WGP_MODE).
+- (NSUInteger)mostThreads
+{
+	const rdna4_program_t &p = _ringLoaded ? _ringProgram : _program;
+	const uint32_t wide = p.properties >> 10 & 1 ? 1 : 2, granules = (((p.rsrc1 & 63) + 1) * 8 + 23) / 24;
+	return MIN(1536 / 24 / granules, 16u) * 32 * wide * (p.rsrc1 >> 29 & 1 ? 4 : 2);
+}
+
+- (RDNA4MTLComputePipeline *)forLargeGroups
+{
+	@synchronized(self) {
+		NSError *why = nil;
+		if (!_forLarge && !_large)
+			_forLarge = [[RDNA4MTLComputePipeline alloc] initWithDevice:_device function:_function
+			                                                     linked:(NSArray<id<MTLFunction>> *)[_linked ?: @[] arrayByAddingObjectsFromArray:_libraries]
+			                                                      large:YES error:&why];
+		if (why)
+			RLOG(@"RDNA4MTL: %@ for groups of more than %lu threads: %@", _functionName, (unsigned long)self.mostThreads, why.localizedDescription);
+		return _forLarge;
+	}
 }
 
 - (NSError *)ensureLoaded
@@ -6962,7 +6898,7 @@ static std::vector<__unsafe_unretained RDNA4MTLComputePipeline *> &gLoadedComput
 	if (!_device.gpu)
 		return rdna4Error(@"the kext's runtime client is not open (root only)", 0);
 	NSData *elf = nil;
-	NSError *why = translateFunction(function, linked, glState(function) ? [NSData data] : nil, 0, &elf, &_buffers);
+	NSError *why = translateFunction(function, linked, glState(function) ? [NSData data] : nil, _large ? kLargeGroups : 0, &elf, &_buffers);
 	if (why)
 		return why;
 	if (const char *dir = diagEnv("RDNA4_DUMP_KERNELS"))   // (a debugging aid: each translated compute kernel's code object, by name)
@@ -9869,6 +9805,18 @@ static NSError *runRereading(RDNA4MTLDevice *device, RDNA4MTLComputePipeline *pi
 	@autoreleasepool {
 		if (!_pipeline) {
 			RLOG(@"RDNA4MTL: a dispatch without a compute pipeline, left out");
+			return;
+		}
+		const NSUInteger inGroup = groupSize.width * groupSize.height * groupSize.depth, most = _pipeline.mostThreads;
+		if (inGroup > most) {
+			RDNA4MTLComputePipeline *const asked = _pipeline, *const large = [asked forLargeGroups];
+			if (!large || inGroup > large.mostThreads) {
+				RLOG(@"RDNA4MTL: a dispatch of %@ in groups of %lu threads, left out: %lu at most", asked.functionName, (unsigned long)inGroup, (unsigned long)most);
+				return;
+			}
+			[self setComputePipelineState:large];
+			[self record:groups groupSize:groupSize grid:grid];
+			_pipeline = asked;
 			return;
 		}
 		// The translator's kernargs: a buffer address per index, u32 threads per group x y z, u32 threads in the grid x y z, the texture table.
@@ -19528,7 +19476,7 @@ static BOOL wholeMetallib(NSData *d)
 		return nil;
 	if (libraries.count)
 		linked = (NSArray<id<MTLFunction>> *)[linked ?: @[] arrayByAddingObjectsFromArray:libraries];
-	return [[RDNA4MTLComputePipeline alloc] initWithDevice:self function:function linked:linked error:error];
+	return [[RDNA4MTLComputePipeline alloc] initWithDevice:self function:function linked:linked large:NO error:error];
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)function error:(NSError **)error

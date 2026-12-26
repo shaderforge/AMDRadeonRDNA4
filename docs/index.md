@@ -187,7 +187,7 @@ built one in place. What ships it is `tools/package/`.
 
 | Where | What |
 |------|---------|
-| `driver/` | The Metal driver: `RDNA4MTLDevice.mm` (device, resources, encoders, pipelines, OpenGL's side), `RDNA4Mesh.hpp` and `RDNA4MeshGrid.h` (mesh pipelines), `RDNA4Patches.h` (tessellation), `RDNA4XR.h` (extended-range formats), `RDNA4FXTemporal.mm` (MetalFX's temporal scaler on FSR 3.1). |
+| `driver/` | The Metal driver: `RDNA4MTLDevice.mm` (device, resources, encoders, pipelines, OpenGL's side), `RDNA4Mesh.hpp` and `RDNA4MeshGrid.h` (mesh pipelines), `RDNA4Patches.h` (tessellation), `RDNA4RayTree.h` (the tree rays walk), `RDNA4XR.h` (extended-range formats), `RDNA4FXTemporal.mm` (MetalFX's temporal scaler on FSR 3.1). |
 | `metal/` | The driver's own Metal functions: `rdna4.metal`, and `fsr3.metal` beside FSR 3.1's passes (`tools/gen/build-fsr3.sh`). |
 | `mlx/` | `gemmlib.c`: matrix multiplies on gfx12's matrix units, which the translator puts in place of MLX's own kernels; `gemmlib.h` is its bitcode. |
 | `include/`, `lib/` | `librdna4`, the C library over the kext's user client (buffers, programs, dispatches, Present and Restore), shipped as `AMDRadeonRDNA4.framework`. |
