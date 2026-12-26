@@ -202,7 +202,7 @@ unidades matriciales (WMMA) a 99 TFLOPS en FP16. Ver *Entorno de ejecución de c
 **Experimental, desde la 0.5.10.** [MLX](https://github.com/ml-explore/mlx) de Apple, compilado para x86_64 con su backend de
 Metal activado (una línea de su `CMakeLists.txt`), funciona en el dispositivo Metal del controlador. Las 72 operaciones que
 comprueba `test/mlx-ops.cpp` dan los resultados correctos, y los números aleatorios (`mx.random`) funcionan. Una multiplicación de
-matrices de 4096x4096 alcanza unos 14 TFLOPS en FP32 y, en las unidades de matrices de la tarjeta, 66 TFLOPS en FP16.
+matrices de 4096x4096 alcanza unos 15 TFLOPS en FP32 y, en las unidades de matrices de la tarjeta, 63 TFLOPS en FP16.
 
 Estos resultados son de la 0.6.0. En la 0.5.11 la multiplicación en FP32 va a unos 0.6 TFLOPS, y repetirla puede colgar la
 tarjeta. BF16 también usa las unidades de matrices, y entre las operaciones comprobadas hay multiplicaciones de matrices
@@ -575,6 +575,57 @@ BSD-2-Clause-Patent; el resto del repositorio es BSD-3-Clause.
 Qué es cada directorio y archivo fuente: [docs/index.md](../index.md). Las notas de diseño y las mediciones de la
 GPU paravirtual están en `docs/m0-pvgpu.md` y `docs/m1-stream.md`, las del controlador Metal nativo en
 `docs/native-metal-spike.md`.
+
+## Rendimiento
+
+Medido el 2026-12-26 con la rama `next`, que será la 0.6.0, en una RX 9070 XT con Resizable BAR activado, un Ryzen 7 9700X y macOS
+Tahoe 26.6.2. Cada cifra es la mediana de tres ejecuciones.
+
+**Un Mac con Apple M5 es la referencia en las pruebas del proyecto** (GPU de 8 núcleos, 16 GB, macOS 26.5.2): las pruebas de Metal
+de `test/` también se ejecutan en él, y los resultados de la tarjeta se comparan con los del controlador de Apple. Las tablas dan
+su velocidad como comparación. Una es una tarjeta gráfica de escritorio y la otra una GPU integrada en el procesador, así que
+comparan las dos máquinas, no los dos controladores.
+
+| Prueba | RX 9070 XT | Apple M5 |
+|---|---|---|
+| Multiplicaciones con suma en FP32 | 40 TFLOPS | 3.0 TFLOPS |
+| Un kernel que lee y escribe búferes de 4 MiB | 3250 GB/s | 299 GB/s |
+| Un kernel que lee y escribe búferes de 256 MiB | 573 GB/s | 130 GB/s |
+| Copia de búferes de 4 MiB | 2200 GB/s | 300 GB/s |
+| Copia de búferes de 256 MiB | 571 GB/s | 133 GB/s |
+| 1000 llamadas de dibujo | 1.07 ms | 0.25 ms |
+| 10000 llamadas de dibujo | 11.1 ms | 0.77 ms |
+| Construcción de la estructura de aceleración de 131072 triángulos | 25 ms | 3.9 ms |
+| Rayos contra colinas de 131072 triángulos, desde una cámara | 6660 millones/s | 3950 millones/s |
+| Rayos contra colinas de 131072 triángulos, en direcciones aleatorias | 2090 millones/s | 2650 millones/s |
+| Rayos contra 131072 triángulos dispersos, desde una cámara | 875 millones/s | 1570 millones/s |
+| Rayos contra 131072 triángulos dispersos, en direcciones aleatorias | 463 millones/s | 340 millones/s |
+| Rayos contra 2000 copias de una malla, desde una cámara | 1130 millones/s | 1960 millones/s |
+| Rayos contra 2000 copias de una malla, en direcciones aleatorias | 719 millones/s | 1040 millones/s |
+
+Las tasas de transferencia cuentan los bytes leídos y los escritos. El M5 va por delante en las llamadas de dibujo, en la
+construcción de estructuras de aceleración y en cuatro de las seis pruebas de rayos.
+
+| Juegos en la tarjeta | Resultado |
+|---|---|
+| vkQuake (MoltenVK), `timedemo demo1`, 1920x1080 | 138.5 fps |
+| vkQuake2, `timedemo` `demo1.dm2`, 5120x2880 | 250 fps |
+| OpenMW RTX, path tracing en Vulkan, 1920x1080, calculado a 1280x720 | 117.8 fps |
+
+| MLX: Producto de matrices | RX 9070 XT | Apple M5 |
+|---|---|---|
+| 1024x1024, FP32 | 6.4 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP32 | 13.1 TFLOPS | 2.8 TFLOPS |
+| 4096x4096, FP32 | 15.0 TFLOPS | 2.8 TFLOPS |
+| 1024x1024, FP16 | 14.1 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP16 | 39.4 TFLOPS | 2.9 TFLOPS |
+| 4096x4096, FP16 | 62.9 TFLOPS | 3.1 TFLOPS |
+
+La tarjeta ejecutó MLX 0.34.0. El M5 ejecutó MLX 0.32.1 tal como lo compila Homebrew, sin los kernels para los aceleradores
+neuronales del M5; no se ha medido una compilación que los tenga. Cuando una o ambas matrices están transpuestas, FP32 va de 7 a
+18 TFLOPS en la tarjeta.
+
+Los programas son `test/metal-bench.m`, `test/ray-bench.m` y `test/mlx-matmul.cpp`.
 
 ## Problemas conocidos
 

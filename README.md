@@ -198,8 +198,8 @@ DMA transfers, a 3-D dispatch, each client in an address space of its own. SGEMM
 
 **Experimental, since 0.5.10.** Apple's [MLX](https://github.com/ml-explore/mlx), built for x86_64 with its Metal backend on
 (one line of its `CMakeLists.txt`), runs on the driver's Metal device. All 72 operations that `test/mlx-ops.cpp` checks give
-the right results, and random numbers (`mx.random`) work. A 4096x4096 matrix multiply runs at about 14 TFLOPS in FP32 and, on
-the card's matrix units, at 66 TFLOPS in FP16.
+the right results, and random numbers (`mx.random`) work. A 4096x4096 matrix multiply runs at about 15 TFLOPS in FP32 and, on
+the card's matrix units, at 63 TFLOPS in FP16.
 
 These results are for 0.6.0. In 0.5.11 the FP32 multiply runs at about 0.6 TFLOPS, and repeating it can hang the card. BF16 uses
 the matrix units too, and quantized matrix multiplies are among the operations checked. Only single operations have been tested so
@@ -569,6 +569,55 @@ BSD-2-Clause-Patent; the rest of the repository is BSD-3-Clause.
 What each directory and source file is: [docs/index.md](docs/index.md). The design notes and measurements of the
 paravirtual GPU are in `docs/m0-pvgpu.md` and `docs/m1-stream.md`, the native Metal driver's in
 `docs/native-metal-spike.md`.
+
+## Performance
+
+Measured on 2026-12-26 with the `next` branch, which becomes 0.6.0, on an RX 9070 XT with Resizable BAR on, a Ryzen 7 9700X and
+macOS Tahoe 26.6.2. Each figure is the median of three runs.
+
+**An Apple M5 Mac is the reference in the project's testing** (8-core GPU, 16 GB, macOS 26.5.2): the Metal tests in `test/` run on
+it as well, and the card's results are checked against those of Apple's own driver. The tables give its speed for comparison. One
+is a desktop graphics card and the other a GPU built into the processor, so they compare the two machines, not the two drivers.
+
+| Test | RX 9070 XT | Apple M5 |
+|---|---|---|
+| FP32 multiply-adds | 40 TFLOPS | 3.0 TFLOPS |
+| A kernel reading and writing 4 MiB buffers | 3250 GB/s | 299 GB/s |
+| A kernel reading and writing 256 MiB buffers | 573 GB/s | 130 GB/s |
+| Copying 4 MiB buffers | 2200 GB/s | 300 GB/s |
+| Copying 256 MiB buffers | 571 GB/s | 133 GB/s |
+| 1000 draw calls | 1.07 ms | 0.25 ms |
+| 10000 draw calls | 11.1 ms | 0.77 ms |
+| Building the acceleration structure of 131072 triangles | 25 ms | 3.9 ms |
+| Rays at hills of 131072 triangles, from a camera | 6660 million/s | 3950 million/s |
+| Rays at hills of 131072 triangles, in random directions | 2090 million/s | 2650 million/s |
+| Rays at 131072 scattered triangles, from a camera | 875 million/s | 1570 million/s |
+| Rays at 131072 scattered triangles, in random directions | 463 million/s | 340 million/s |
+| Rays at 2000 copies of a mesh, from a camera | 1130 million/s | 1960 million/s |
+| Rays at 2000 copies of a mesh, in random directions | 719 million/s | 1040 million/s |
+
+The transfer rates count the bytes read and the bytes written. The M5 is ahead in draw calls, in building acceleration structures
+and in four of the six ray tests.
+
+| Games on the card | Result |
+|---|---|
+| vkQuake (MoltenVK), `timedemo demo1`, 1920x1080 | 138.5 fps |
+| vkQuake2, `timedemo` `demo1.dm2`, 5120x2880 | 250 fps |
+| OpenMW RTX, path tracing in Vulkan, 1920x1080, traced at 1280x720 | 117.8 fps |
+
+| MLX: Matrix product | RX 9070 XT | Apple M5 |
+|---|---|---|
+| 1024x1024, FP32 | 6.4 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP32 | 13.1 TFLOPS | 2.8 TFLOPS |
+| 4096x4096, FP32 | 15.0 TFLOPS | 2.8 TFLOPS |
+| 1024x1024, FP16 | 14.1 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP16 | 39.4 TFLOPS | 2.9 TFLOPS |
+| 4096x4096, FP16 | 62.9 TFLOPS | 3.1 TFLOPS |
+
+The card ran MLX 0.34.0. The M5 ran MLX 0.32.1 as Homebrew builds it, without the kernels for the M5's neural accelerators; a
+build that has them was not measured. When one or both matrices are transposed, FP32 runs at 7 to 18 TFLOPS on the card.
+
+The programs are `test/metal-bench.m`, `test/ray-bench.m` and `test/mlx-matmul.cpp`.
 
 ## Known issues
 

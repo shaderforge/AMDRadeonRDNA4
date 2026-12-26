@@ -202,7 +202,7 @@ unidades de matriz (WMMA) a 99 TFLOPS em FP16. Veja *Runtime de computação* ab
 **Experimental, desde a 0.5.10.** O [MLX](https://github.com/ml-explore/mlx) da Apple, compilado para x86_64 com o backend Metal
 ativado (uma linha do seu `CMakeLists.txt`), roda no dispositivo Metal do driver. Todas as 72 operações que `test/mlx-ops.cpp`
 verifica dão os resultados corretos, e os números aleatórios (`mx.random`) funcionam. Uma multiplicação de matrizes 4096x4096
-chega a cerca de 14 TFLOPS em FP32 e, nas unidades de matriz da placa, a 66 TFLOPS em FP16.
+chega a cerca de 15 TFLOPS em FP32 e, nas unidades de matriz da placa, a 63 TFLOPS em FP16.
 
 Estes resultados são da 0.6.0. Na 0.5.11 a multiplicação em FP32 roda a cerca de 0.6 TFLOPS, e repeti-la pode travar a placa. BF16
 também usa as unidades de matriz, e multiplicações de matrizes quantizadas estão entre as operações verificadas. Até agora só
@@ -573,6 +573,56 @@ BSD-2-Clause-Patent; o resto do repositório é BSD-3-Clause.
 O que é cada diretório e arquivo-fonte: [docs/index.md](../index.md). As notas de projeto e as medições da
 GPU paravirtual estão em `docs/m0-pvgpu.md` e `docs/m1-stream.md`, as do driver Metal nativo em
 `docs/native-metal-spike.md`.
+
+## Desempenho
+
+Medido em 2026-12-26 com o branch `next`, que será a 0.6.0, em uma RX 9070 XT com Resizable BAR ativado, um Ryzen 7 9700X e o
+macOS Tahoe 26.6.2. Cada valor é a mediana de três execuções.
+
+**Um Mac com Apple M5 é a referência nos testes do projeto** (GPU de 8 núcleos, 16 GB, macOS 26.5.2): os testes de Metal em
+`test/` também rodam nele, e os resultados da placa são comparados com os do driver da própria Apple. As tabelas trazem a
+velocidade dele para comparação. Uma é uma placa de vídeo de desktop e a outra uma GPU embutida no processador, então elas
+comparam as duas máquinas, não os dois drivers.
+
+| Teste | RX 9070 XT | Apple M5 |
+|---|---|---|
+| Multiplicações com soma em FP32 | 40 TFLOPS | 3.0 TFLOPS |
+| Um kernel que lê e grava buffers de 4 MiB | 3250 GB/s | 299 GB/s |
+| Um kernel que lê e grava buffers de 256 MiB | 573 GB/s | 130 GB/s |
+| Cópia de buffers de 4 MiB | 2200 GB/s | 300 GB/s |
+| Cópia de buffers de 256 MiB | 571 GB/s | 133 GB/s |
+| 1000 chamadas de desenho | 1.07 ms | 0.25 ms |
+| 10000 chamadas de desenho | 11.1 ms | 0.77 ms |
+| Construção da estrutura de aceleração de 131072 triângulos | 25 ms | 3.9 ms |
+| Raios em colinas de 131072 triângulos, a partir de uma câmera | 6660 milhões/s | 3950 milhões/s |
+| Raios em colinas de 131072 triângulos, em direções aleatórias | 2090 milhões/s | 2650 milhões/s |
+| Raios em 131072 triângulos espalhados, a partir de uma câmera | 875 milhões/s | 1570 milhões/s |
+| Raios em 131072 triângulos espalhados, em direções aleatórias | 463 milhões/s | 340 milhões/s |
+| Raios em 2000 cópias de uma malha, a partir de uma câmera | 1130 milhões/s | 1960 milhões/s |
+| Raios em 2000 cópias de uma malha, em direções aleatórias | 719 milhões/s | 1040 milhões/s |
+
+As taxas de transferência contam os bytes lidos e os gravados. O M5 está à frente nas chamadas de desenho, na construção de
+estruturas de aceleração e em quatro dos seis testes de raios.
+
+| Jogos na placa | Resultado |
+|---|---|
+| vkQuake (MoltenVK), `timedemo demo1`, 1920x1080 | 138.5 fps |
+| vkQuake2, `timedemo` `demo1.dm2`, 5120x2880 | 250 fps |
+| OpenMW RTX, path tracing em Vulkan, 1920x1080, calculado em 1280x720 | 117.8 fps |
+
+| MLX: Produto de matrizes | RX 9070 XT | Apple M5 |
+|---|---|---|
+| 1024x1024, FP32 | 6.4 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP32 | 13.1 TFLOPS | 2.8 TFLOPS |
+| 4096x4096, FP32 | 15.0 TFLOPS | 2.8 TFLOPS |
+| 1024x1024, FP16 | 14.1 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP16 | 39.4 TFLOPS | 2.9 TFLOPS |
+| 4096x4096, FP16 | 62.9 TFLOPS | 3.1 TFLOPS |
+
+A placa rodou o MLX 0.34.0. O M5 rodou o MLX 0.32.1 como o Homebrew o compila, sem os kernels para os aceleradores neurais do M5;
+uma compilação que os tenha não foi medida. Quando uma das matrizes ou ambas são transpostas, FP32 roda de 7 a 18 TFLOPS na placa.
+
+Os programas são `test/metal-bench.m`, `test/ray-bench.m` e `test/mlx-matmul.cpp`.
 
 ## Problemas conhecidos
 

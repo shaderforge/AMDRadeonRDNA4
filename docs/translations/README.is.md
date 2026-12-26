@@ -202,8 +202,8 @@ TFLOPS, fylkjaeiningarnar (WMMA) á 99 TFLOPS í FP16. Sjá *Keyrsluumhverfi fyr
 
 **Á tilraunastigi, frá 0.5.10.** [MLX](https://github.com/ml-explore/mlx) frá Apple, byggt fyrir x86_64 með Metal-bakendann virkan
 (ein lína í `CMakeLists.txt`), keyrir á Metal-tæki rekilsins. Allar 72 aðgerðirnar sem `test/mlx-ops.cpp` prófar gefa réttar
-niðurstöður og slembitölur (`mx.random`) virka. 4096x4096 fylkjamargföldun keyrir á um 14 TFLOPS í FP32 og, á fylkjaeiningum
-kortsins, á 66 TFLOPS í FP16.
+niðurstöður og slembitölur (`mx.random`) virka. 4096x4096 fylkjamargföldun keyrir á um 15 TFLOPS í FP32 og, á fylkjaeiningum
+kortsins, á 63 TFLOPS í FP16.
 
 Þessar niðurstöður eiga við 0.6.0. Í 0.5.11 keyrir FP32-margföldunin á um 0.6 TFLOPS og sé hún endurtekin getur kortið frosið.
 BF16 notar líka fylkjaeiningarnar og skammtaðar (quantized) fylkjamargfaldanir eru meðal aðgerðanna sem eru prófaðar. Hingað til
@@ -573,6 +573,55 @@ BSD-2-Clause-Patent; afgangurinn af hugbúnaðarsafninu (repository) er undir BS
 
 Hvað hver mappa og hver frumkóðaskrá er: [docs/index.md](../index.md). Hönnunarnótur og mælingar fyrir hálfsýndar-GPU eru í
 `docs/m0-pvgpu.md` og `docs/m1-stream.md`, nótur innfædda Metal-rekilsins í `docs/native-metal-spike.md`.
+
+## Afköst
+
+Mælt 2026-12-26 með greininni `next`, sem verður 0.6.0, á RX 9070 XT með Resizable BAR virkt, Ryzen 7 9700X og macOS Tahoe 26.6.2.
+Hver tala er miðgildi þriggja keyrslna.
+
+**Mac með Apple M5 er viðmiðið í prófunum verkefnisins** (8 kjarna GPU, 16 GB, macOS 26.5.2): Metal-prófin í `test/` eru líka
+keyrð á henni og niðurstöður kortsins bornar saman við niðurstöður rekils Apple. Töflurnar sýna hraða hennar til samanburðar.
+Annað er skjákort fyrir borðtölvu og hitt GPU sem er innbyggt í örgjörvann, svo þær bera saman vélarnar tvær en ekki reklana tvo.
+
+| Próf | RX 9070 XT | Apple M5 |
+|---|---|---|
+| Margföldun með samlagningu í FP32 | 40 TFLOPS | 3.0 TFLOPS |
+| Kjarni sem les og skrifar 4 MiB biðminni | 3250 GB/s | 299 GB/s |
+| Kjarni sem les og skrifar 256 MiB biðminni | 573 GB/s | 130 GB/s |
+| Afritun 4 MiB biðminna | 2200 GB/s | 300 GB/s |
+| Afritun 256 MiB biðminna | 571 GB/s | 133 GB/s |
+| 1000 teikniköll | 1.07 ms | 0.25 ms |
+| 10000 teikniköll | 11.1 ms | 0.77 ms |
+| Smíði hröðunargrindar fyrir 131072 þríhyrninga | 25 ms | 3.9 ms |
+| Geislar á hæðir úr 131072 þríhyrningum, frá myndavél | 6660 milljónir/s | 3950 milljónir/s |
+| Geislar á hæðir úr 131072 þríhyrningum, í slembnar áttir | 2090 milljónir/s | 2650 milljónir/s |
+| Geislar á 131072 dreifða þríhyrninga, frá myndavél | 875 milljónir/s | 1570 milljónir/s |
+| Geislar á 131072 dreifða þríhyrninga, í slembnar áttir | 463 milljónir/s | 340 milljónir/s |
+| Geislar á 2000 afrit af neti, frá myndavél | 1130 milljónir/s | 1960 milljónir/s |
+| Geislar á 2000 afrit af neti, í slembnar áttir | 719 milljónir/s | 1040 milljónir/s |
+
+Flutningshraðinn telur bæði lesin og skrifuð bæti. M5 er á undan í teikniköllum, í smíði hröðunargrinda og í fjórum af
+geislaprófunum sex.
+
+| Leikir á kortinu | Niðurstaða |
+|---|---|
+| vkQuake (MoltenVK), `timedemo demo1`, 1920x1080 | 138.5 fps |
+| vkQuake2, `timedemo` `demo1.dm2`, 5120x2880 | 250 fps |
+| OpenMW RTX, path tracing í Vulkan, 1920x1080, reiknað í 1280x720 | 117.8 fps |
+
+| MLX: Fylkjamargföldun | RX 9070 XT | Apple M5 |
+|---|---|---|
+| 1024x1024, FP32 | 6.4 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP32 | 13.1 TFLOPS | 2.8 TFLOPS |
+| 4096x4096, FP32 | 15.0 TFLOPS | 2.8 TFLOPS |
+| 1024x1024, FP16 | 14.1 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP16 | 39.4 TFLOPS | 2.9 TFLOPS |
+| 4096x4096, FP16 | 62.9 TFLOPS | 3.1 TFLOPS |
+
+Kortið keyrði MLX 0.34.0. M5 keyrði MLX 0.32.1 eins og Homebrew byggir það, án kjarnanna fyrir taugahraðla M5; útgáfa sem hefur þá
+var ekki mæld. Þegar öðru fylkinu eða báðum er bylt keyrir FP32 á 7 til 18 TFLOPS á kortinu.
+
+Forritin eru `test/metal-bench.m`, `test/ray-bench.m` og `test/mlx-matmul.cpp`.
 
 ## Þekkt vandamál
 

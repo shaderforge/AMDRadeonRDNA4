@@ -133,7 +133,7 @@ macOS의 OpenGL 4.1은 Metal 위에서 동작하므로(`AppleMetalOpenGLRenderer
 
 ### 머신 러닝(MLX)
 
-**실험적 기능, 0.5.10부터.** Apple의 [MLX](https://github.com/ml-explore/mlx)를 Metal 백엔드를 켜고(`CMakeLists.txt`의 한 줄) x86_64용으로 빌드하면 드라이버의 Metal 장치에서 실행된다. `test/mlx-ops.cpp`가 검사하는 72개 연산은 모두 올바른 결과를 내며, 난수(`mx.random`)도 동작한다. 4096x4096 행렬 곱셈은 FP32에서 약 14 TFLOPS, 카드의 행렬 유닛을 쓰는 FP16에서 66 TFLOPS로 실행된다.
+**실험적 기능, 0.5.10부터.** Apple의 [MLX](https://github.com/ml-explore/mlx)를 Metal 백엔드를 켜고(`CMakeLists.txt`의 한 줄) x86_64용으로 빌드하면 드라이버의 Metal 장치에서 실행된다. `test/mlx-ops.cpp`가 검사하는 72개 연산은 모두 올바른 결과를 내며, 난수(`mx.random`)도 동작한다. 4096x4096 행렬 곱셈은 FP32에서 약 15 TFLOPS, 카드의 행렬 유닛을 쓰는 FP16에서 63 TFLOPS로 실행된다.
 
 이 결과는 0.6.0 기준이다. 0.5.11에서는 FP32 곱셈이 약 0.6 TFLOPS로 실행되고, 반복하면 카드가 멈출 수 있다. BF16도 행렬 유닛을 쓰며, 검사하는 연산에는 양자화된 행렬 곱셈도 포함된다. 지금까지는 개별 연산만 테스트했으며, 언어 모델 같은 완전한 모델은 테스트하지 않았다.
 
@@ -410,6 +410,50 @@ tools/vm/vm-opencore.sh --kext "$(make -s product-dir VMTEST=1)"/AMDRadeonRDNA4.
 ## 문서
 
 각 디렉터리와 소스 파일의 설명: [docs/index.md](../../docs/index.md). 반가상화 GPU의 설계 노트와 측정 결과는 `docs/m0-pvgpu.md`와 `docs/m1-stream.md`에, 네이티브 Metal 드라이버의 것은 `docs/native-metal-spike.md`에 있다.
+
+## 성능
+
+2026-12-26에 0.6.0이 될 `next` 브랜치로, Resizable BAR를 켠 RX 9070 XT, Ryzen 7 9700X, macOS Tahoe 26.6.2에서 측정했다. 각 수치는 세 번 실행한 결과의 중앙값이다.
+
+**이 프로젝트의 테스트에서는 Apple M5 Mac을 기준으로 삼는다**(8코어 GPU, 16 GB, macOS 26.5.2). `test/`의 Metal 테스트를 이 Mac에서도 실행하고, 카드의 결과를 Apple 자체 드라이버의 결과와 대조한다. 표에는 비교를 위해 그 속도도 함께 실었다. 하나는 데스크톱 그래픽 카드이고 다른 하나는 프로세서에 내장된 GPU이므로, 두 드라이버가 아니라 두 기기를 비교한 것이다.
+
+| 테스트 | RX 9070 XT | Apple M5 |
+|---|---|---|
+| FP32 곱셈-덧셈 | 40 TFLOPS | 3.0 TFLOPS |
+| 4 MiB 버퍼를 읽고 쓰는 커널 | 3250 GB/s | 299 GB/s |
+| 256 MiB 버퍼를 읽고 쓰는 커널 | 573 GB/s | 130 GB/s |
+| 4 MiB 버퍼 복사 | 2200 GB/s | 300 GB/s |
+| 256 MiB 버퍼 복사 | 571 GB/s | 133 GB/s |
+| 드로 콜 1000회 | 1.07 ms | 0.25 ms |
+| 드로 콜 10000회 | 11.1 ms | 0.77 ms |
+| 삼각형 131072개의 가속 구조 생성 | 25 ms | 3.9 ms |
+| 삼각형 131072개로 된 언덕을 향한 광선, 카메라에서 | 6660 백만 개/s | 3950 백만 개/s |
+| 삼각형 131072개로 된 언덕을 향한 광선, 무작위 방향 | 2090 백만 개/s | 2650 백만 개/s |
+| 흩어진 삼각형 131072개를 향한 광선, 카메라에서 | 875 백만 개/s | 1570 백만 개/s |
+| 흩어진 삼각형 131072개를 향한 광선, 무작위 방향 | 463 백만 개/s | 340 백만 개/s |
+| 메시 사본 2000개를 향한 광선, 카메라에서 | 1130 백만 개/s | 1960 백만 개/s |
+| 메시 사본 2000개를 향한 광선, 무작위 방향 | 719 백만 개/s | 1040 백만 개/s |
+
+전송 속도는 읽은 바이트와 쓴 바이트를 모두 센 값이다. 드로 콜, 가속 구조 생성, 그리고 광선 테스트 여섯 개 중 네 개에서는 M5가 앞선다.
+
+| 카드에서 실행한 게임 | 결과 |
+|---|---|
+| vkQuake (MoltenVK), `timedemo demo1`, 1920x1080 | 138.5 fps |
+| vkQuake2, `timedemo` `demo1.dm2`, 5120x2880 | 250 fps |
+| OpenMW RTX, Vulkan 패스 트레이싱, 1920x1080, 계산은 1280x720 | 117.8 fps |
+
+| MLX: 행렬 곱 | RX 9070 XT | Apple M5 |
+|---|---|---|
+| 1024x1024, FP32 | 6.4 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP32 | 13.1 TFLOPS | 2.8 TFLOPS |
+| 4096x4096, FP32 | 15.0 TFLOPS | 2.8 TFLOPS |
+| 1024x1024, FP16 | 14.1 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP16 | 39.4 TFLOPS | 2.9 TFLOPS |
+| 4096x4096, FP16 | 62.9 TFLOPS | 3.1 TFLOPS |
+
+카드에서는 MLX 0.34.0을 실행했다. M5에서는 Homebrew가 빌드한 MLX 0.32.1을 실행했는데, 여기에는 M5의 신경망 가속기용 커널이 없다. 그 커널이 있는 빌드는 측정하지 않았다. 행렬 하나 또는 둘 다 전치된 경우 FP32는 카드에서 7~18 TFLOPS로 실행된다.
+
+사용한 프로그램은 `test/metal-bench.m`, `test/ray-bench.m`, `test/mlx-matmul.cpp`이다.
 
 ## 알려진 문제
 

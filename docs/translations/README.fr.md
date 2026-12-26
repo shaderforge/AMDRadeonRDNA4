@@ -203,7 +203,7 @@ unités matricielles (WMMA) à 99 TFLOPS en FP16. Voir *Runtime de calcul* plus 
 **Expérimental, depuis la 0.5.10.** [MLX](https://github.com/ml-explore/mlx) d'Apple, compilé pour x86_64 avec son backend Metal
 activé (une ligne de son `CMakeLists.txt`), tourne sur le périphérique Metal du pilote. Les 72 opérations que vérifie
 `test/mlx-ops.cpp` donnent les bons résultats, et les nombres aléatoires (`mx.random`) fonctionnent. Une multiplication de
-matrices 4096x4096 atteint environ 14 TFLOPS en FP32 et, sur les unités matricielles de la carte, 66 TFLOPS en FP16.
+matrices 4096x4096 atteint environ 15 TFLOPS en FP32 et, sur les unités matricielles de la carte, 63 TFLOPS en FP16.
 
 Ces résultats valent pour la 0.6.0. Dans la 0.5.11, la multiplication en FP32 tourne à environ 0.6 TFLOPS, et la répéter peut
 bloquer la carte. BF16 utilise aussi les unités matricielles, et des multiplications de matrices quantifiées font partie des
@@ -576,6 +576,57 @@ BSD-2-Clause-Patent ; le reste du dépôt est sous BSD-3-Clause.
 Le rôle de chaque répertoire et fichier source : [docs/index.md](../index.md). Les notes de conception et les mesures du
 GPU paravirtuel sont dans `docs/m0-pvgpu.md` et `docs/m1-stream.md`, celles du pilote Metal natif dans
 `docs/native-metal-spike.md`.
+
+## Performances
+
+Mesurées le 2026-12-26 avec la branche `next`, qui devient la 0.6.0, sur une RX 9070 XT avec Resizable BAR activé, un Ryzen 7
+9700X et macOS Tahoe 26.6.2. Chaque valeur est la médiane de trois exécutions.
+
+**Un Mac Apple M5 sert de référence dans les tests du projet** (GPU à 8 cœurs, 16 Go, macOS 26.5.2) : les tests Metal de `test/` y
+sont aussi exécutés, et les résultats de la carte sont comparés à ceux du pilote d'Apple. Les tableaux donnent sa vitesse à titre
+de comparaison. L'une est une carte graphique de bureau, l'autre un GPU intégré au processeur : ils comparent donc les deux
+machines, pas les deux pilotes.
+
+| Test | RX 9070 XT | Apple M5 |
+|---|---|---|
+| Multiplications-additions en FP32 | 40 TFLOPS | 3.0 TFLOPS |
+| Un noyau qui lit et écrit des tampons de 4 Mio | 3250 GB/s | 299 GB/s |
+| Un noyau qui lit et écrit des tampons de 256 Mio | 573 GB/s | 130 GB/s |
+| Copie de tampons de 4 Mio | 2200 GB/s | 300 GB/s |
+| Copie de tampons de 256 Mio | 571 GB/s | 133 GB/s |
+| 1000 appels de dessin | 1.07 ms | 0.25 ms |
+| 10000 appels de dessin | 11.1 ms | 0.77 ms |
+| Construction de la structure d'accélération de 131072 triangles | 25 ms | 3.9 ms |
+| Rayons sur des collines de 131072 triangles, depuis une caméra | 6660 millions/s | 3950 millions/s |
+| Rayons sur des collines de 131072 triangles, dans des directions aléatoires | 2090 millions/s | 2650 millions/s |
+| Rayons sur 131072 triangles dispersés, depuis une caméra | 875 millions/s | 1570 millions/s |
+| Rayons sur 131072 triangles dispersés, dans des directions aléatoires | 463 millions/s | 340 millions/s |
+| Rayons sur 2000 copies d'un maillage, depuis une caméra | 1130 millions/s | 1960 millions/s |
+| Rayons sur 2000 copies d'un maillage, dans des directions aléatoires | 719 millions/s | 1040 millions/s |
+
+Les débits comptent les octets lus et les octets écrits. Le M5 est devant pour les appels de dessin, la construction des
+structures d'accélération et quatre des six tests de rayons.
+
+| Jeux sur la carte | Résultat |
+|---|---|
+| vkQuake (MoltenVK), `timedemo demo1`, 1920x1080 | 138.5 fps |
+| vkQuake2, `timedemo` `demo1.dm2`, 5120x2880 | 250 fps |
+| OpenMW RTX, path tracing en Vulkan, 1920x1080, calculé en 1280x720 | 117.8 fps |
+
+| MLX: Produit de matrices | RX 9070 XT | Apple M5 |
+|---|---|---|
+| 1024x1024, FP32 | 6.4 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP32 | 13.1 TFLOPS | 2.8 TFLOPS |
+| 4096x4096, FP32 | 15.0 TFLOPS | 2.8 TFLOPS |
+| 1024x1024, FP16 | 14.1 TFLOPS | 2.3 TFLOPS |
+| 2048x2048, FP16 | 39.4 TFLOPS | 2.9 TFLOPS |
+| 4096x4096, FP16 | 62.9 TFLOPS | 3.1 TFLOPS |
+
+La carte exécutait MLX 0.34.0. Le M5 exécutait MLX 0.32.1 tel que Homebrew le compile, sans les noyaux pour les accélérateurs
+neuronaux du M5 ; une version qui les contient n'a pas été mesurée. Quand une des matrices ou les deux sont transposées, le FP32
+atteint 7 à 18 TFLOPS sur la carte.
+
+Les programmes sont `test/metal-bench.m`, `test/ray-bench.m` et `test/mlx-matmul.cpp`.
 
 ## Problèmes connus
 
