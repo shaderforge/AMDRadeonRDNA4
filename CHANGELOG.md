@@ -89,6 +89,20 @@ otherwise). The newest version is on top. How versions and branches work is in `
 - **Kernels with a function that calls itself once more, and with tables of constants inside a function** (#179, by @shaderforge): PyTorch's
   `bessel_j1` and `bessel_y1` were refused, and such tables filled every thread's scratch memory. `test/slow-inline-probe.m`: 0 of 30
   cases wrong, 7 before.
+- **Large buffers have their copy on the card too** (#186, by @shaderforge): Shared buffers over 256 MiB that kernels read again and again, such as a
+  language model's output matrix, went over PCIe each time. RX 9070 XT: a read of 320 MiB 10.1 to 0.74 ms; Qwen3-8B (4 bit) in MLX 58 to 83
+  tokens a second, as its author measured. Making such a buffer takes up to 70 ms longer.
+- **Dynamic libraries** (#181, by @shaderforge) for kernels: made from source or loaded, written to files, preloaded, and together with visible
+  function tables. Data that is no metallib gives an error, not a library that has every function. `test/capabilities-libraries-probe.m`:
+  0 of 40 cases wrong, 23 before.
+- **Fragment functions that write several colour targets but not the first** (#182, by @shaderforge), as MoltenVK's `vkCmdClearAttachments` and
+  Apple's OpenGL clears do; their draws were left out. `test/fragment-outputs-probe.m`: 0 of 89 cases wrong, 24 before.
+- **Alpha to one, and alpha to coverage with several targets or none** (#183, by @shaderforge). A draw whose pipeline, target and depth buffer do
+  not agree on the sample count gives an error; it could write past the depth buffer's end. `test/msaa-alpha-probe.m`: 0 of 37 cases wrong.
+- **Read-write textures of tier 2** (#184, by @shaderforge), a command buffer's `kernelStartTime` and `kernelEndTime`, and nil from a heap that has
+  no room for an acceleration structure. `test/api-gaps-probe.m`: 0 of 86 cases wrong, 10 before.
+- **Indirect commands that a shader encoded are gone once the CPU resets them** (#185, by @shaderforge); they ran again.
+  `test/icb-cpu-reset-probe.m`: 0 of 16 cases wrong, 6 before.
 - **Raster order groups** (#157, by @shaderforge) for buffers and textures: overlapping fragments take turns. Writes to memory by a fragment
   shader are no longer made twice along the edge between two triangles.
 - **Depth and stencil textures are copied, with every level and slice** (#159, by @shaderforge), between textures and to and from buffers;
