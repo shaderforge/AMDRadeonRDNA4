@@ -201,6 +201,10 @@ float16 rdna4_rt_intersect(float ox, float oy, float oz, float dx, float dy, flo
 	return r;
 }
 
+// An instance structure's number of instances, and instance i's own structure (null past the last)
+unsigned rdna4_rt_instances(guint *as) { return as && as[0] == 0x32534152u ? as[1] : 0; }
+guint *rdna4_rt_instance(guint *as, unsigned i) { return i < rdna4_rt_instances(as) ? (guint *)(recordOf(as + 4 + kRtInstanceWords * i) << 4 >> 4) : 0; }
+
 // ---- intersection_query: the same walk, stopped at each primitive the shader has to decide on (a triangle that is not opaque, a box)
 
 void rdna4_rq_reset(Query *q, float ox, float oy, float oz, float dx, float dy, float dz, float tmin, float tmax, guint *as, unsigned how, unsigned mask)

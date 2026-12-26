@@ -142,6 +142,8 @@ otherwise). The newest version is on top. How versions and branches work is in `
   Rays with NaN, infinity, no direction or no length meet nothing, a ray does not meet a triangle at its very start or end, and very small
   triangles are met, all as on Apple's GPUs (`test/ray-edges-probe.m`, 0 of 92 cases wrong). A query stepped before its first `reset` hung
   the compute queue, and a compacted structure had no room for a refit.
+  Shaders can also ask an instance structure for its count and its instances' structures, use null structures, and read a query's settings
+  back (`test/ray-structures-probe.m`, 0 of 69 cases wrong); such shaders were refused.
 - **Intersection function tables, and function pointers in draws.** A ray's hits on boxes and on triangles that are not opaque are up to the
   functions a table has for them, with payloads, buffers and visible function tables of their own; from kernels, vertex and fragment
   functions, and with the tables in argument buffers. Visible function tables work in vertex and fragment functions too. The driver now says

@@ -29,7 +29,8 @@ typedef struct {
 } RtQuery;
 
 // An intersector's or a query's settings in one word (Metal's values, metal_raytracing)
-enum { kRtAny = 1, kRtCounterClockwise = 2, kRtCullShift = 2, kRtGeometryShift = 4, kRtOpacityShift = 7, kRtForcedShift = 9 };
+// (the geometry types to expect and the identity transforms are promises, kept for get_intersection_params alone)
+enum { kRtAny = 1, kRtCounterClockwise = 2, kRtCullShift = 2, kRtGeometryShift = 4, kRtOpacityShift = 7, kRtForcedShift = 9, kRtTypeShift = 11, kRtIdentityShift = 14 };
 
 // A primitive's last word: its flags, and above them where its data is, in 16 bytes from the structure's start (0: none)
 enum { kRtOpaque = 1, kRtBox = 2, kRtDataShift = 4 };

@@ -1594,15 +1594,15 @@ static void unrollLoops(Function &k) {
 }
 
 // An intersector's or a query's settings as rtlib.c takes them (RtHow in rtquery.h), from the call's nine words before its last one or two
-// flags: winding, triangle cull mode, geometry cull mode, opacity cull mode, forced opacity, then what the driver has no use for (the
-// geometry's type, which is a promise, and curves). accept any intersection is the last flag.
+// flags: winding, triangle cull mode, geometry cull mode, opacity cull mode, forced opacity, the geometry's types, then curves' (none here).
+// With instances the first flag is identity transforms; accept any intersection is the last.
+static constexpr struct RtSetting { unsigned mask, shift; } kRtSettings[] = {{1, 1}, {3, kRtCullShift}, {7, kRtGeometryShift}, {3, kRtOpacityShift}, {3, kRtForcedShift}, {7, kRtTypeShift}};
 static Value *raySettings(IRBuilder<> &b, CallInst *c, bool instances) {
 	const unsigned last = c->arg_size() - 1, first = last - (instances ? 1 : 0) - 9;
 	Value *how = b.CreateZExt(c->getArgOperand(last), b.getInt32Ty());
-	const unsigned shift[] = {1, kRtCullShift, kRtGeometryShift, kRtOpacityShift, kRtForcedShift};
-	for (unsigned i = 0; i < 5; i++)
-		how = b.CreateOr(how, b.CreateShl(b.CreateAnd(c->getArgOperand(first + i), i == 2 ? 7 : 3), shift[i]));
-	return how;
+	for (unsigned i = 0; i < 6; i++)
+		how = b.CreateOr(how, b.CreateShl(b.CreateAnd(c->getArgOperand(first + i), kRtSettings[i].mask), kRtSettings[i].shift));
+	return instances ? b.CreateOr(how, b.CreateShl(b.CreateZExt(c->getArgOperand(last - 1), b.getInt32Ty()), kRtIdentityShift)) : how;
 }
 
 // The ray, its distances, the structure, the settings and the instance mask: what rdna4_rt_intersect and rdna4_rq_reset take. at: the
@@ -1731,6 +1731,17 @@ static Value *rayQueryCall(IRBuilder<> &b, CallInst *c, StringRef name) {
 		return three(offsetof(RtQuery, origin));
 	if (function == "get_world_space_ray_direction")
 		return three(offsetof(RtQuery, direction));
+	if (function == "get_intersection_params") {   // raySettings' words and flags again; curves' are 0, as on an M5
+		auto *st = dyn_cast<StructType>(c->getType());
+		if (!st || st->getNumElements() != (instances ? 11 : 10))
+			return nullptr;
+		Value *how = field(offsetof(RtQuery, how), i32), *r = Constant::getNullValue(st);
+		for (unsigned i = 0; i < 6; i++)
+			r = b.CreateInsertValue(r, b.CreateAnd(b.CreateLShr(how, kRtSettings[i].shift), kRtSettings[i].mask), i);
+		if (instances)
+			r = b.CreateInsertValue(r, b.CreateTrunc(b.CreateLShr(how, kRtIdentityShift), b.getInt1Ty()), 9);
+		return b.CreateInsertValue(r, b.CreateTrunc(how, b.getInt1Ty()), instances ? 10 : 9);
+	}
 	const bool committed = function.contains("_committed_");
 	if (!committed && !function.contains("_candidate_"))
 		return nullptr;
@@ -1932,7 +1943,8 @@ static std::string legalize(Function &k) {
 		const auto [op, type] = name.rsplit('.');   // e.g. "min.s" and "i32", "sqrt" and "f32", "wg" and "barrier"
 		// no intersection functions: rtlib.c's traversal takes none. A null texture: what MPS's depthwise convolution fills the slots of
 		// a texture array it does not use with.
-		if (name == "get_null_intersection_function_table" || name.starts_with("get_null_texture")) {
+		if (name == "get_null_intersection_function_table" || name.starts_with("get_null_texture") || name == "get_null_instance_acceleration_structure" ||
+		    name == "get_null_primitive_acceleration_structure") {
 			c->replaceAllUsesWith(ConstantPointerNull::get(cast<PointerType>(c->getType())));
 			gone.push_back(c);
 			continue;
@@ -1943,6 +1955,13 @@ static std::string legalize(Function &k) {
 				return f->getName().str() + " of a form not supported yet";
 			if (!c->getType()->isVoidTy())
 				c->replaceAllUsesWith(hit);
+			gone.push_back(c);
+			continue;
+		}
+		if (name == "get_instance_count_instance_acceleration_structure" || name == "get_primitive_acceleration_structure_instance_acceleration_structure") {
+			const bool counts = name.starts_with("get_instance_count");
+			SmallVector<Value *, 2> args(c->args());
+			c->replaceAllUsesWith(callRtlib(b, counts ? "rdna4_rt_instances" : "rdna4_rt_instance", c->getType(), args));
 			gone.push_back(c);
 			continue;
 		}
