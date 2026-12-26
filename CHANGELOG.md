@@ -147,6 +147,9 @@ otherwise). The newest version is on top. How versions and branches work is in `
 - **Ray tracing is 1.7 to 3 times as fast.** Rays are tested against boxes by the card's ray accelerators, eight boxes at a time, and no longer
   by the shader one by one. `test/ray-bench.m` on an RX 9070 XT, 131072 triangles, million rays a second: camera rays 3800 -> 6900 and random
   ones 830 -> 2200 on a hilly surface, 550 -> 1020 and 184 -> 550 in a cloud. The triangle test, and so every hit, is the same as before.
+- **Rays find their instances by a tree.** They went through all of an instance structure's instances in turn. 2000 instances of a mesh, camera and
+  random rays: 52 -> 1130 and 41 -> 720 million a second with an intersector, 29 -> 1690 and 26 -> 870 with a query; 10 instances about twice
+  as fast. Structures are also built on several processor cores: 131072 triangles in 23 to 27 ms, 69 to 80 before.
 - **Intersection function tables, and function pointers in draws.** A ray's hits on boxes and on triangles that are not opaque are up to the
   functions a table has for them, with payloads, buffers and visible function tables of their own; from kernels, vertex and fragment
   functions, and with the tables in argument buffers. Visible function tables work in vertex and fragment functions too. The driver now says

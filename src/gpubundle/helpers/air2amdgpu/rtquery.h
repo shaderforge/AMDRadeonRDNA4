@@ -31,8 +31,8 @@ typedef struct {
 	float o[3], d[3];                         // the ray in the space of the instance being walked
 	unsigned mask, how;                       // RtHow
 	unsigned long long as, blas;              // the structure asked, and the primitive one being walked (0: the next instance's turn)
-	unsigned next, options;                   // the instance after it, its options
-	RtWalk walk;
+	unsigned next, options;                   // the instance after it (without a tree over them), its options
+	RtWalk walk, instances;                   // the primitive structure's, and the one over the instances
 	unsigned at;                              // the leaf's next primitive, in 16 bytes from the structure's start (0: the next leaf's turn)
 	float farthest;                           // the ray's maximum distance as given
 	unsigned done;

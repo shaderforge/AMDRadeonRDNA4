@@ -85,6 +85,7 @@
 #include <atomic>
 #include <libproc.h>
 #include <mutex>
+#include <optional>
 #include <condition_variable>
 #include <chrono>
 #include <sys/sysctl.h>
@@ -5403,6 +5404,26 @@ static NSError *rtPrimitives(MTLPrimitiveAccelerationStructureDescriptor *d, NSM
 	return nil;
 }
 
+// The boxes of the primitive structures built so far (lo, hi; lo above hi: empty), by their addresses, which is all an instance built from a
+// resource ID has of its structure
+struct RtBox { float v[6]; };
+static std::mutex gRtBoxLock;
+static std::unordered_map<uint64_t, RtBox> gRtBoxes;
+static std::optional<RtBox> rtBoxOf(uint64_t address)
+{
+	std::lock_guard<std::mutex> hold(gRtBoxLock);
+	const auto at = gRtBoxes.find(address);
+	return at == gRtBoxes.end() ? std::nullopt : std::optional<RtBox>(at->second);
+}
+static void rtSetBox(uint64_t address, std::optional<RtBox> box)
+{
+	std::lock_guard<std::mutex> hold(gRtBoxLock);
+	if (box)
+		gRtBoxes[address] = *box;
+	else
+		gRtBoxes.erase(address);
+}
+
 @interface RDNA4MTLAccelerationStructure : NSObject <MTLAccelerationStructure>
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device size:(NSUInteger)size;
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device memory:(RDNA4MTLBuffer *)memory;
@@ -5427,6 +5448,12 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 	_device = device;
 	_memory = memory;
 	return self;
+}
+
+- (void)dealloc
+{
+	if (_memory)
+		rtSetBox(_memory.gpuAddress, std::nullopt);   // (another structure may get the address)
 }
 
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device size:(NSUInteger)size
@@ -5461,6 +5488,7 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 	const uint8_t *from = cpuOf(source.memory) ? (const uint8_t *)cpuOf(source.memory) : rtInput(source.memory, 0, source.used, staged, &why);
 	why = from ? [self wrote:from bytes:source.used] : why;
 	_compacted = source.compacted;
+	rtSetBox(_memory.gpuAddress, why ? std::nullopt : rtBoxOf(source.memory.gpuAddress));
 	return why;
 }
 
@@ -5488,6 +5516,8 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 	if (!cpuOf(_memory))
 		own.resize(bytes);
 	uint32_t *head = own.empty() ? (uint32_t *)cpuOf(_memory) : (uint32_t *)own.data();
+	std::vector<RtTri> boxes;   // of the instances a ray can meet, in the world
+	BOOL whole = YES;           // whether each has one: a structure not built yet has none, and without all of them there is no tree
 	for (NSUInteger i = 0; i < count; i++) {
 		// the transform, then options, mask, function table offset and: a structure's index[, a user ID], or a user ID and a structure's resource ID
 		const uint8_t *inst = instBase + i * stride;
@@ -5518,6 +5548,10 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 				rec[4 * r + k] = inv[r][k];
 			rec[4 * r + 3] = -(inv[r][0] * a[0][3] + inv[r][1] * a[1][3] + inv[r][2] * a[2][3]);
 		}
+		if (const std::optional<RtBox> box = rtBoxOf(blas); !box)
+			whole = NO;
+		else if (box->v[0] <= box->v[3])
+			boxes.push_back(rtWorldBox(a, box->v, (uint32_t)i));   // (else it has nothing to meet)
 		blas |= (uint64_t)(word[0] & 15) << kRtOptionsShift;
 		memcpy(rec + 12, &blas, 8);
 		((uint32_t *)rec)[14] = word[1];
@@ -5527,6 +5561,8 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 	head[0] = 0x32534152u;   // 'RAS2'
 	head[1] = (uint32_t)count;
 	head[2] = head[3] = 0;
+	if (whole && !boxes.empty())
+		rtInstanceTree(head, (uint32_t)count, boxes);
 	return [self wrote:(const uint8_t *)head bytes:bytes];
 }
 
@@ -5576,15 +5612,14 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 	uint32_t used = 0;
 	std::vector<RtNode> two(2 * (size_t)count + 1);
 	if (count)
-		rtBuild(rtTris, 0, count, two.data(), &used, 0);
+		rtBuild(rtTris, 0, count, two.data());
 	for (uint32_t i = 0; i < count; i++)
 		for (int k = 0; k < 3; k++) {
 			if (!(rtTris[i].flags & kRtBox))
 				rtTris[i].v[3 + k] -= rtTris[i].v[k];
 			rtTris[i].v[6 + k] -= rtTris[i].v[k];   // (a box's: 0)
 		}
-	used = 0;
-	const uint64_t dataAt = count ? rtWide(two.data(), rtTris, (uint8_t *)head, &used) : kRtHeader;
+	const uint64_t dataAt = count ? rtPrimitiveTree(two.data(), rtTris, (uint8_t *)head, &used) : kRtHeader;
 	memcpy((uint8_t *)head + dataAt, data.bytes, data.length);
 	head[0] = kRtMagic;
 	head[1] = used;
@@ -5593,6 +5628,10 @@ static RDNA4MTLBuffer *structureMemory(id<MTLAccelerationStructure> as);
 	for (MTLAccelerationStructureGeometryDescriptor *g in d.geometryDescriptors)
 		*functions++ = (uint32_t)g.intersectionFunctionTableOffset;
 	why = [self wrote:(const uint8_t *)head bytes:(uint8_t *)functions - (uint8_t *)head];
+	RtBox box = { { INFINITY, INFINITY, INFINITY, -INFINITY, -INFINITY, -INFINITY } };
+	if (count)
+		memcpy(box.v, two[0].lo, 12), memcpy(box.v + 3, two[0].hi, 12);
+	rtSetBox(_memory.gpuAddress, why ? std::nullopt : std::optional<RtBox>(box));
 	if (d.usage & MTLAccelerationStructureUsageRefit)   // (a refit is a build afresh, which may need more nodes)
 		_compacted = room;
 	return why;

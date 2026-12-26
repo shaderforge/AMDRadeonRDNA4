@@ -10,13 +10,13 @@ typedef unsigned Uint10 __attribute__((ext_vector_type(10)));
 typedef float Float3 __attribute__((ext_vector_type(3)));
 
 static unsigned long steps, again;   // nodes tested, and those tested once more on the way back up
-static const uint8_t *tree, *treeEnd;
+static std::vector<std::pair<const uint8_t *, const uint8_t *>> trees;   // where nodes are
 
 // image_bvh8_intersect_ray on a node of ours: leaves first, then boxes, each the nearest first
 static Uint10 cardBoxes(unsigned long base, float far, unsigned char, Float3 o, Float3 d, unsigned node, Uint4, Float3 *, Float3 *)
 {
 	const uint8_t *at = (const uint8_t *)((base + (node & ~7u)) << 3);
-	if ((node & 7) != kRtBoxNode || at < tree + kRtHeader || at + kRtNodeBytes > treeEnd || (at - tree) % kRtNodeBytes)
+	if ((node & 7) != kRtBoxNode || std::none_of(trees.begin(), trees.end(), [&](auto &t) { return at >= t.first && at < t.second && (at - t.first) % kRtNodeBytes == 0; }))
 		printf("no node: %x\n", node), abort();
 	const RtBoxes *b = (const RtBoxes *)at;
 	struct Met { bool box; float near; unsigned node; } met[8];
@@ -82,14 +82,13 @@ int main()
 			memset(memory, 0xaa, room);
 			std::vector<RtNode> two(2 * (size_t)count + 1);
 			if (count)
-				rtBuild(tris.data(), 0, count, two.data(), &used, 0);
+				rtBuild(tris.data(), 0, count, two.data());
 			for (RtTri &t : tris)
 				for (int k = 0; k < 6; k++)
 					t.v[3 + k] -= t.v[k % 3];
-			used = 0;
-			const uint64_t data = count ? rtWide(two.data(), tris.data(), (uint8_t *)memory, &used) : kRtHeader;
+			const uint64_t data = count ? rtPrimitiveTree(two.data(), tris.data(), (uint8_t *)memory, &used) : kRtHeader;
 			head[0] = kRtMagic, head[1] = used;
-			tree = (const uint8_t *)memory, treeEnd = tree + kRtHeader + used * (size_t)kRtNodeBytes;
+			trees = { { (const uint8_t *)memory + kRtHeader, (const uint8_t *)memory + kRtHeader + used * (size_t)kRtNodeBytes } };
 			cases++;
 			if (data + 16 * count + 4 * 5 > room)
 				wrong++, printf("scene %d, %u triangles: %llu bytes, asked for %llu\n", scene, count, data + 16 * count + 20, room);
@@ -140,6 +139,83 @@ int main()
 			}
 			free(memory);
 		}
+	// instances of a few triangles each, moved and scaled, some masked: with the tree over them as without it (each walked in turn)
+	for (uint32_t count : { 1u, 2u, 8u, 9u, 200u, 3000u }) {
+		enum { kParts = 3 };
+		void *part[kParts];
+		RtNode root[kParts];
+		trees.clear();
+		for (int p = 0; p < kParts; p++) {
+			std::vector<RtTri> tris(3 + 20 * p);
+			for (size_t i = 0; i < tris.size(); i++) {
+				tris[i].prim = (uint32_t)i, tris[i].geom = 0, tris[i].flags = 0;
+				for (int k = 0; k < 9; k++)
+					tris[i].v[k] = rnd(-1, 1);
+			}
+			std::vector<RtNode> two(2 * tris.size() + 1);
+			uint32_t used = 0;
+			rtBuild(tris.data(), 0, (uint32_t)tris.size(), two.data());
+			root[p] = two[0];
+			for (RtTri &t : tris)
+				for (int k = 0; k < 6; k++)
+					t.v[3 + k] -= t.v[k % 3];
+			posix_memalign(&part[p], 4096, rtBytes(tris.size(), 0, 1));
+			rtPrimitiveTree(two.data(), tris.data(), (uint8_t *)part[p], &used);
+			((uint32_t *)part[p])[0] = kRtMagic, ((uint32_t *)part[p])[1] = used;
+			trees.push_back({ (uint8_t *)part[p] + kRtHeader, (uint8_t *)part[p] + kRtHeader + used * (size_t)kRtNodeBytes });
+		}
+		void *memory[2];
+		for (int tree = 0; tree < 2; tree++) {
+			posix_memalign(&memory[tree], 4096, rtInstanceBytes(count));
+			uint32_t *head = (uint32_t *)memory[tree];
+			memset(head, 0, rtInstanceBytes(count));
+			head[0] = 0x32534152u, head[1] = count;
+			std::vector<RtTri> boxes;
+			srand48(count);
+			for (uint32_t i = 0; i < count; i++) {
+				const float size = rnd(0.02f, 0.3f), m[3][4] = { { size, 0, 0, rnd(-3, 3) }, { 0, 0, -size, rnd(-3, 3) }, { 0, size, 0, rnd(-3, 3) } };
+				float *rec = (float *)(head + 4 + kRtInstanceWords * i);
+				for (int r = 0; r < 3; r++)   // (a turn and a scale: the inverse is the transpose / size^2)
+					for (int c = 0; c < 3; c++)
+						rec[4 * r + c] = m[c][r] / (size * size), rec[4 * r + 3] -= m[c][r] / (size * size) * m[c][3];
+				const uint64_t at = (uint64_t)part[i % kParts];
+				memcpy(rec + 12, &at, 8);
+				((uint32_t *)rec)[14] = i % 5 ? 1 : 2, ((uint32_t *)rec)[15] = 7 * i;
+				float box[6];
+				memcpy(box, root[i % kParts].lo, 12), memcpy(box + 3, root[i % kParts].hi, 12);
+				boxes.push_back(rtWorldBox(m, box, i));
+			}
+			if (tree) {
+				rtInstanceTree(head, count, boxes);
+				trees.push_back({ (uint8_t *)(head + head[2]), (uint8_t *)(head + head[3]) });
+				if ((head[3] + count) * 4ull > rtInstanceBytes(count))
+					wrong++, printf("%u instances: larger than asked for\n", count);
+			}
+		}
+		for (int i = 0; i < 1500; i++) {
+			const float o[3] = { rnd(-4, 4), rnd(-4, 4), rnd(-4, 4) }, d[3] = { rnd(-1, 1), i % 9 ? rnd(-1, 1) : 0, rnd(-1, 1) };
+			cases += 2;
+			float16 h[2];
+			std::vector<uint64_t> asked[2];
+			for (int tree = 0; tree < 2; tree++) {
+				h[tree] = rdna4_rt_intersect(o[0], o[1], o[2], d[0], d[1], d[2], 0, INFINITY, (guint *)memory[tree], 0, i % 3 ? 1 : 3);
+				RtQuery q;
+				rdna4_rq_reset(&q, o[0], o[1], o[2], d[0], d[1], d[2], 0, INFINITY, (guint *)memory[tree], 2u << kRtForcedShift, i % 3 ? 1 : 3);
+				while (rdna4_rq_next(&q) && asked[tree].size() < 1000000)
+					asked[tree].push_back((uint64_t)q.candidate.instance << 32 | q.candidate.user << 8 | q.candidate.primitive);
+				std::sort(asked[tree].begin(), asked[tree].end());
+			}
+			if (word(h[0][0]) != word(h[1][0]) || h[0][1] != h[1][1] || word(h[0][2]) != word(h[1][2]) || word(h[0][7]) != word(h[1][7]) || word(h[0][8]) != word(h[1][8]))
+				wrong++, printf("%u instances, ray %d: %g in instance %u, not %g in %u\n", count, i, h[1][1], word(h[1][7]), h[0][1], word(h[0][7]));
+			if (asked[0] != asked[1])
+				wrong++, printf("%u instances, ray %d: asked about %zu, not %zu\n", count, i, asked[1].size(), asked[0].size());
+			if (wrong > 20)
+				return 1;
+		}
+		free(memory[0]), free(memory[1]);
+		for (void *p : part)
+			free(p);
+	}
 	if (!again)   // (scene 2's rays meet everything: more than the stack holds)
 		wrong++, printf("no walk went back up: the way through the parents is not tested\n");
 	printf("test-ray-tree: %d of %d cases wrong\n", wrong, cases);

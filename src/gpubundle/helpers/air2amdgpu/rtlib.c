@@ -13,11 +13,12 @@
  *   box's f32 lo[3], hi[3], 0[3]; u32 primitive id, u32 geometry index, u32 flags and place of its data (rtquery.h)
  *   then the primitives' data, then a word a geometry: its offset into an intersection function table
  *
- * An instance structure ('RAS2', buildInstances): +0 u32 magic, u32 instance count, u32 0, u32 0; then per instance 80 bytes: f32 the
+ * An instance structure ('RAS2', buildInstances): +0 u32 magic, u32 instance count, u32 the word its tree starts at (0: none, a structure
+ * was not built yet), u32 the word of the list of instances the tree's leaves number; then per instance 80 bytes: f32 the
  * world-to-object transform as 3 rows of 4 (x' = m0 x + m1 y + m2 z + m3, ...), u64 the address of its primitive structure with its
  * options in the top bits (rtquery.h), u32 its mask, u32 its user id, u32 its offset into an intersection function table, 12 of nothing.
  * The ray goes into each instance's space unnormalised, so a hit's distance is the world's. An instance whose mask shares no bit with the ray's is skipped.
- * ponytail: the instances are walked one after another: a tree over them once scenes of many show up in a profile.
+ * The tree is of the same nodes, over the instances' boxes in the world.
  */
 #include "rtquery.h"
 
@@ -242,6 +243,27 @@ INLINE Ray intoInstance(guint *rec, Ray r)
 
 INLINE unsigned long recordOf(guint *rec) { return ((unsigned long)rec[13] << 32) | rec[12]; }   // address and options
 
+// The next instance the ray may meet nearer than `best`, or kRtNone: by the tree over them, else each in turn (*next)
+INLINE unsigned nextInstance(guint *as, Ray ray, float far, float best, unsigned mask, unsigned *next, RtWalk *w)
+{
+	const unsigned count = as[1], tree = as[2], list = as[3];
+	for (;;) {
+		unsigned i = *next;
+		if (tree) {
+			const unsigned leaf = nextLeaf(as + tree - kRtNodeBytes / 4, ray, far, best, w);
+			if (leaf == kRtNone)
+				return kRtNone;
+			i = as[list + leaf / (kRtNodeBytes / 8)];
+		} else if ((*next)++ >= count) {
+			return kRtNone;
+		}
+		guint *rec = as + 4 + kRtInstanceWords * i;
+		guint *blas = (guint *)(recordOf(rec) << 4 >> 4);
+		if (rec[14] & mask && blas && blas[0] == kRtMagic && blas[1])
+			return i;
+	}
+}
+
 // An intersector's answer, as lanes (ints as their bits): intersection type (0 none, 1 triangle), distance, primitive id, geometry index,
 // barycentrics u, v (vertex 1's and 2's weights), front facing, instance index, user instance id, primitive data's address (two lanes).
 float16 rdna4_rt_intersect(float ox, float oy, float oz, float dx, float dy, float dz, float tmin, float tmax, guint *as, unsigned how, unsigned mask)
@@ -254,10 +276,11 @@ float16 rdna4_rt_intersect(float ox, float oy, float oz, float dx, float dy, flo
 		return primitive(ray, tmin, tmax, as, how, 0);
 	float16 r = { 0 };
 	float best = tmax;
-	for (unsigned i = 0, count = as[1]; i < count; i++) {
+	unsigned next = 0;
+	RtWalk w;
+	startWalk(&w);
+	for (unsigned i; (i = nextInstance(as, ray, tmax, best, mask, &next, &w)) != kRtNone;) {
 		guint *rec = as + 4 + kRtInstanceWords * i;
-		if (!(rec[14] & mask))
-			continue;
 		const unsigned long at = recordOf(rec);
 		const float16 h = primitive(intoInstance(rec, ray), tmin, best, (guint *)(at << 4 >> 4), how, (unsigned)(at >> kRtOptionsShift));
 		if (word(h[0]) != 1)
@@ -296,6 +319,7 @@ void rdna4_rq_reset(Query *q, float ox, float oy, float oz, float dx, float dy, 
 	q->next = q->options = q->at = 0;
 	q->farthest = tmax;
 	startWalk(&q->walk);
+	startWalk(&q->instances);
 	q->done = !isRay((Ray) { ox, oy, oz, dx, dy, dz }, tmin, tmax);
 }
 
@@ -312,16 +336,14 @@ INLINE int enter(Query *q)
 		blas = i || !as[1] ? 0 : (unsigned long)as;
 		i = 1;
 	} else if (as && as[0] == 0x32534152u) {
-		for (const unsigned count = as[1]; !blas && i < count; i++) {
-			guint *rec = as + 4 + kRtInstanceWords * i;
+		const unsigned n = nextInstance(as, world, q->farthest, q->committed.distance, q->mask, &i, &q->instances);
+		if (n != kRtNone) {
+			guint *rec = as + 4 + kRtInstanceWords * n;
 			const unsigned long at = recordOf(rec);
-			guint *b = (guint *)(at << 4 >> 4);
-			if (!(rec[14] & q->mask) || !b || b[0] != kRtMagic || !b[1])
-				continue;
-			blas = (unsigned long)b;
+			blas = at << 4 >> 4;
 			options = (unsigned)(at >> kRtOptionsShift);
 			r = intoInstance(rec, world);
-			q->candidate.instance = i;
+			q->candidate.instance = n;
 			q->candidate.user = rec[15];
 		}
 	}
