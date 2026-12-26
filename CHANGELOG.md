@@ -144,6 +144,9 @@ otherwise). The newest version is on top. How versions and branches work is in `
   the compute queue, and a compacted structure had no room for a refit.
   Shaders can also ask an instance structure for its count and its instances' structures, use null structures, and read a query's settings
   back (`test/ray-structures-probe.m`, 0 of 69 cases wrong); such shaders were refused.
+- **Ray tracing is 1.7 to 3 times as fast.** Rays are tested against boxes by the card's ray accelerators, eight boxes at a time, and no longer
+  by the shader one by one. `test/ray-bench.m` on an RX 9070 XT, 131072 triangles, million rays a second: camera rays 3800 -> 6900 and random
+  ones 830 -> 2200 on a hilly surface, 550 -> 1020 and 184 -> 550 in a cloud. The triangle test, and so every hit, is the same as before.
 - **Intersection function tables, and function pointers in draws.** A ray's hits on boxes and on triangles that are not opaque are up to the
   functions a table has for them, with payloads, buffers and visible function tables of their own; from kernels, vertex and fragment
   functions, and with the tables in argument buffers. Visible function tables work in vertex and fragment functions too. The driver now says

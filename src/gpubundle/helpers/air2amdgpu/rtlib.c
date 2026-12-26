@@ -7,14 +7,11 @@
  * libraries.
  *
  * The acceleration structure is the device's own (src/gpubundle/driver/RDNA4MTLDevice.mm -build:), built by the CPU:
- *   +0   u32 magic 'RAS1', u32 node count, u32 primitive count, u32 the word where the geometries' function table offsets start
- *   +16  nodes, 32 bytes each, depth first: f32 lo[3], u32 escape, f32 hi[3], u32 prims (0: an inner node; else first << 4 | count)
- *   then primitives, 48 bytes each: a triangle's f32 v0[3], e1[3], e2[3] (e1 = v1 - v0, e2 = v2 - v0) or a box's f32 lo[3], hi[3], 0[3];
- *   u32 primitive id, u32 geometry index, u32 flags and place of its data (rtquery.h)
+ *   +0    u32 magic 'RAS3', u32 node count, u32 primitive count, u32 the word where the geometries' function table offsets start
+ *   +128  the nodes the card tests rays against, 128 bytes each (RtBoxes there), the root first
+ *   then the leaves, each whole 128 bytes: primitives of 48 bytes, a triangle's f32 v0[3], e1[3], e2[3] (e1 = v1 - v0, e2 = v2 - v0) or a
+ *   box's f32 lo[3], hi[3], 0[3]; u32 primitive id, u32 geometry index, u32 flags and place of its data (rtquery.h)
  *   then the primitives' data, then a word a geometry: its offset into an intersection function table
- * A node's escape is the node after its subtree: the traversal is stackless (kernels get no scratch memory for a stack). A ray that
- * meets a node's box goes on to the next node (an inner node's first child) after testing a leaf's primitives; one that misses goes to
- * the escape.
  *
  * An instance structure ('RAS2', buildInstances): +0 u32 magic, u32 instance count, u32 0, u32 0; then per instance 80 bytes: f32 the
  * world-to-object transform as 3 rows of 4 (x' = m0 x + m1 y + m2 z + m3, ...), u64 the address of its primitive structure with its
@@ -118,32 +115,107 @@ INLINE int sideCulled(unsigned how, unsigned options, int front)
 
 INLINE unsigned long dataOf(guint *as, unsigned flags) { return flags >> kRtDataShift ? (unsigned long)as + 16ul * (flags >> kRtDataShift) : 0; }
 
+typedef unsigned uint4 __attribute__((ext_vector_type(4)));
+typedef unsigned uint10 __attribute__((ext_vector_type(10)));
+typedef float float3 __attribute__((ext_vector_type(3)));
+
+// The boxes of `node` the ray meets before `far`, as their nodes' numbers: leaves first, then boxes, each the nearest first, then kRtNone.
+// The descriptor: all of memory, 8 boxes of 12 bits an edge (compressed), sorted across all eight.
+INLINE uint10 boxes(guint *as, unsigned node, Ray r, float far)
+{
+	const uint4 all = { 0, 1u << 31 | 1u << 20, 0xffffffffu, 0x3ffu | 1u << 19 | 1u << 21 | 1u << 24 | 1u << 31 };
+	float3 o, d;
+	return __builtin_amdgcn_image_bvh8_intersect_ray((unsigned long)as >> 3, far, 0xff, (float3) { r.ox, r.oy, r.oz }, (float3) { r.dx, r.dy, r.dz }, node, all, &o, &d);
+}
+
+INLINE void startWalk(RtWalk *w)
+{
+	w->node = kRtRoot;
+	w->last = w->box = kRtNone;
+	w->lost = 0;
+	for (int i = 0; i < kRtStack; i++)
+		w->stack[i] = kRtNone;
+}
+
+INLINE unsigned pop(RtWalk *w)
+{
+	const unsigned n = w->stack[0];
+	for (int i = 0; i + 1 < kRtStack; i++)
+		w->stack[i] = w->stack[i + 1];
+	w->stack[kRtStack - 1] = kRtNone;
+	return n;
+}
+
+// The next leaf whose box the ray meets nearer than `best`, or kRtNone. Shaders have no memory for a stack, so it is a short one in
+// registers: once it is empty and nodes fell off its end, the walk goes on from the last node's parent, whose boxes in the same order
+// (`far` is the ray's own end, not the nearest hit's) say what comes after that node.
+INLINE unsigned nextLeaf(guint *as, Ray r, float far, float best, RtWalk *w)
+{
+	for (;;) {
+		unsigned after = kRtNone, n = w->node;
+		if (n == kRtNone) {
+			if (!w->lost)
+				return kRtNone;
+			after = w->last;
+			n = after & 4 ? as[(after >> 3) * 16 + 2] : w->box;
+			if (n == kRtNone)
+				return kRtNone;
+		}
+		w->last = n;
+		if (!(n & 4)) {
+			w->node = pop(w);
+			return n;
+		}
+		w->box = n;
+		const uint10 met = boxes(as, n, r, after == kRtNone ? best : far);
+		if (after != kRtNone) {
+			unsigned next = kRtNone;
+			for (int i = 0; i < 7; i++)
+				next = met[i] == after ? met[i + 1] : next;
+			w->node = next;
+			continue;
+		}
+		if (met[0] == kRtNone) {
+			w->node = pop(w);
+			continue;
+		}
+		w->node = met[0];
+		// met[1..7] onto the stack: what is there moves up by their number, in steps of 4, 2 and 1
+		const unsigned count = (met[1] != kRtNone) + (met[2] != kRtNone) + (met[3] != kRtNone) + (met[4] != kRtNone) + (met[5] != kRtNone) +
+		                       (met[6] != kRtNone) + (met[7] != kRtNone);
+		for (int by = 4; by; by >>= 1) {
+			const int move = (count & by) != 0;
+			for (int i = kRtStack - 1; i >= 0; i--) {
+				if (i >= kRtStack - by)
+					w->lost |= move && w->stack[i] != kRtNone;
+				w->stack[i] = !move ? w->stack[i] : i >= by ? w->stack[i - by] : kRtNone;
+			}
+		}
+		for (int i = 0; i < 7 && i < kRtStack; i++)
+			w->stack[i] = met[i + 1] != kRtNone ? met[i + 1] : w->stack[i];
+	}
+}
+
+INLINE gfloat4 *leafAt(guint *as, unsigned leaf) { return (gfloat4 *)(as + (leaf >> 3) * 16); }
+
 // The closest triangle (the first with kRtAny) of a primitive structure, in the lanes rdna4_rt_intersect gives. Boxes are an intersection
 // function's to accept, so they are passed over, and without one every triangle is opaque (as on Apple's GPUs: kRtForcedShift).
 INLINE float16 primitive(Ray ray, float tmin, float tmax, guint *as, unsigned how, unsigned options)
 {
 	float16 r = { 0 };
 
-	if (!as || as[0] != 0x31534152u)   // 'RAS1'
+	if (!as || as[0] != kRtMagic || !as[1])
 		return r;
-	const unsigned nodes = as[1];
-	guint *node = as + 4;
-	gfloat4 *tri = (gfloat4 *)(node + 8 * nodes);
-	const float ix = 1.0f / ray.dx, iy = 1.0f / ray.dy, iz = 1.0f / ray.dz;
 	float best = tmax;
-
-	for (unsigned i = 0; i < nodes;) {
-		gfloat4 *n4 = (gfloat4 *)(node + 8 * i);
-		const float4 n0 = n4[0], n1 = n4[1];
-		const unsigned escape = word(n0.w), prims = word(n1.w);
-
-		if (!meets(ray, ix, iy, iz, n0, n1, tmin, best)) {
-			i = escape;
-			continue;
-		}
-		for (unsigned k = prims >> 4, end = (prims >> 4) + (prims & 15); prims && k < end; k++) {
-			const float4 a0 = tri[3 * k], a1 = tri[3 * k + 1], a2 = tri[3 * k + 2];
-			const unsigned flags = word(a2.w);
+	RtWalk w;
+	startWalk(&w);
+	for (unsigned leaf; (leaf = nextLeaf(as, ray, tmax, best, &w)) != kRtNone;) {
+		unsigned flags;
+		gfloat4 *tri = leafAt(as, leaf);
+		do {
+			const float4 a0 = tri[0], a1 = tri[1], a2 = tri[2];
+			tri += 3;
+			flags = word(a2.w);
 			if (flags & kRtBox || culled(how, options, flags))
 				continue;
 			const Tri t = triangle(ray, a0, a1, a2, tmin, best);
@@ -155,8 +227,7 @@ INLINE float16 primitive(Ray ray, float tmin, float tmax, guint *as, unsigned ho
 			r = (float16) { bits(1), t.d, a2.y, a2.z, t.u, t.v, bits(front), 0, 0, bits((unsigned)data), bits((unsigned)(data >> 32)) };
 			if (how & kRtAny)
 				return r;
-		}
-		i = prims ? escape : i + 1;
+		} while (!(flags & kRtLast));
 	}
 	return r;
 }
@@ -222,7 +293,9 @@ void rdna4_rq_reset(Query *q, float ox, float oy, float oz, float dx, float dy, 
 	q->mask = mask, q->how = how;
 	q->as = (unsigned long)as;
 	q->blas = 0;
-	q->next = q->options = q->node = q->at = q->end = 0;
+	q->next = q->options = q->at = 0;
+	q->farthest = tmax;
+	startWalk(&q->walk);
 	q->done = !isRay((Ray) { ox, oy, oz, dx, dy, dz }, tmin, tmax);
 }
 
@@ -235,15 +308,15 @@ INLINE int enter(Query *q)
 	unsigned long blas = 0;
 	unsigned i = q->next, options = 0;
 
-	if (as && as[0] == 0x31534152u) {
-		blas = i ? 0 : (unsigned long)as;
+	if (as && as[0] == kRtMagic) {
+		blas = i || !as[1] ? 0 : (unsigned long)as;
 		i = 1;
 	} else if (as && as[0] == 0x32534152u) {
 		for (const unsigned count = as[1]; !blas && i < count; i++) {
 			guint *rec = as + 4 + kRtInstanceWords * i;
 			const unsigned long at = recordOf(rec);
 			guint *b = (guint *)(at << 4 >> 4);
-			if (!(rec[14] & q->mask) || !b || b[0] != 0x31534152u)
+			if (!(rec[14] & q->mask) || !b || b[0] != kRtMagic || !b[1])
 				continue;
 			blas = (unsigned long)b;
 			options = (unsigned)(at >> kRtOptionsShift);
@@ -257,7 +330,8 @@ INLINE int enter(Query *q)
 	q->options = options;
 	q->o[0] = r.ox, q->o[1] = r.oy, q->o[2] = r.oz;
 	q->d[0] = r.dx, q->d[1] = r.dy, q->d[2] = r.dz;
-	q->node = q->at = q->end = 0;
+	q->at = 0;
+	startWalk(&q->walk);
 	return blas != 0;
 }
 
@@ -267,24 +341,21 @@ int rdna4_rq_next(Query *q)
 		if (!q->blas && !enter(q))
 			break;
 		guint *as = (guint *)(unsigned long)q->blas;
-		const unsigned nodes = as[1], how = q->how, options = q->options;
-		gfloat4 *node = (gfloat4 *)(as + 4), *tri = node + 2 * nodes;
+		const unsigned how = q->how, options = q->options;
 		const Ray ray = { q->o[0], q->o[1], q->o[2], q->d[0], q->d[1], q->d[2] };
 		const float ix = 1.0f / ray.dx, iy = 1.0f / ray.dy, iz = 1.0f / ray.dz, tmin = q->nearest;
 
-		while (q->at < q->end || q->node < nodes) {
-			if (q->at >= q->end) {
-				const float4 n0 = node[2 * q->node], n1 = node[2 * q->node + 1];
-				const unsigned prims = word(n1.w);
-				const int met = meets(ray, ix, iy, iz, n0, n1, tmin, q->committed.distance);
-				if (met && prims)
-					q->at = prims >> 4, q->end = (prims >> 4) + (prims & 15);
-				q->node = met && !prims ? q->node + 1 : word(n0.w);
-				continue;
+		for (;;) {
+			if (!q->at) {
+				const unsigned leaf = nextLeaf(as, ray, q->farthest, q->committed.distance, &q->walk);
+				if (leaf == kRtNone)
+					break;
+				q->at = (leaf >> 3) * 4;
 			}
-			const unsigned k = q->at++;
-			const float4 a0 = tri[3 * k], a1 = tri[3 * k + 1], a2 = tri[3 * k + 2];
+			gfloat4 *tri = (gfloat4 *)as + q->at;
+			const float4 a0 = tri[0], a1 = tri[1], a2 = tri[2];
 			const unsigned flags = word(a2.w);
+			q->at = flags & kRtLast ? 0 : q->at + 3;
 			if (culled(how, options, flags))
 				continue;
 			Tri t = { 0, 0, 0, 0 };
