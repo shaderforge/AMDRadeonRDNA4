@@ -6024,7 +6024,8 @@ static NSError *translateFunctionNow(id<MTLFunction> function, NSArray<id<MTLFun
 // What a fragment function's translation takes from its render pipeline (RDNA4_AIR2AMDGPU_ALPHA, part of a translation's keys): alpha to one,
 // and alpha to coverage of several samples where the alpha is not MRT0's: with alpha to one, several attachments (drawn one at a time) or no
 // attachment 0. 0 for nearly every pipeline, and for every other stage.
-enum { kAlphaToOne = 1, kAlphaInZ = 2 };
+enum { kAlphaToOne = 1, kAlphaInZ = 2,
+       kLargeGroups = 4 };   // (in the same place, a kernel's: for groups of up to 1024 threads whatever it spills, -forLargeGroups)
 static unsigned alphaOf(MTLRenderPipelineDescriptor *desc)
 {
 	BOOL inZ = desc.alphaToOneEnabled || desc.colorAttachments[0].pixelFormat == MTLPixelFormatInvalid;
@@ -6087,7 +6088,8 @@ static bool kextRunsScratch(rdna4_t *gpu)
 
 // What the translator is told besides the function (and part of a translation's cache key): bit 0 RDNA4_AIR2AMDGPU_MRT, an OpenGL pipeline's
 // shader (`stage`) exporting all its colour targets at once (record "MRTS"; RDNA4_MRT=0: none does), bit 1 RDNA4_ALLOW_SCRATCH, a kernel's
-// scratch when the kext runs those (draws have their own scratch ring, gfxScratch); from bit 2 RDNA4_AIR2AMDGPU_ALPHA (alphaOf)
+// scratch when the kext runs those (draws have their own scratch ring, gfxScratch); from bit 2 RDNA4_AIR2AMDGPU_ALPHA (alphaOf), and bit 4 not
+// RDNA4_AIR2AMDGPU_GROUPS (kLargeGroups)
 static unsigned translatorEnv(NSData *stage, unsigned alpha, rdna4_t *gpu)
 {
 	static const char *const mrt = getenv("RDNA4_MRT");
@@ -6316,8 +6318,11 @@ static NSError *translateFunctionNow(id<MTLFunction> function, NSArray<id<MTLFun
 			environment.push_back(together);
 		if (withScratch)
 			environment.push_back(scratchOk);
-		if (alpha)
-			environment.push_back(alpha == kAlphaToOne ? toOne : alpha == kAlphaInZ ? inZ : both);
+		if (alpha & 3)
+			environment.push_back((alpha & 3) == kAlphaToOne ? toOne : (alpha & 3) == kAlphaInZ ? inZ : both);
+		static char smaller[] = "RDNA4_AIR2AMDGPU_GROUPS=512";
+		if (!(alpha & kLargeGroups))
+			environment.push_back(smaller);
 		environment.push_back(NULL);
 		// Without the app's exception ports: a translator that crashes is a function that did not translate, not the app's crash. A
 		// child inherits its parent's task exception ports, and a game's crash handler (Crashpad) took each translator abort
@@ -6601,6 +6606,8 @@ enum RDNA4IndexKind { kIndexTriSeq = 1, kIndexQuadSeq = 2, kIndexTri16 = 4, kInd
 @property (readonly) uint32_t textures;   // how many its table holds: 16, or its highest index + 1
 @property (readonly) BOOL textureHandles;   // and it reads their handles (RDNA4_MTLC_KERNEL_TEXTURE_HANDLES)
 @property BOOL supportIndirectCommandBuffers;   // as its descriptor asked (any can be replayed: RDNA4MTLIndirectCommandBuffer)
+@property (readonly) NSUInteger mostThreads;    // the largest group whose registers fit a CU at once: a larger one never starts
+- (RDNA4MTLComputePipeline *)forLargeGroups;    // the same kernel for groups past mostThreads, nil: none
 - (NSError *)ensureLoaded;
 @end
 
@@ -6790,17 +6797,20 @@ static std::vector<__unsafe_unretained RDNA4MTLComputePipeline *> &gLoadedComput
 	NSArray<id<MTLFunction>> *_linked;   // (their numbers in a visible function table: 1 .., in this order)
 	NSArray *_libraries;                 // the RDNA4MTLDynamicLibrary its functions import from
 	id<MTLFunction> _function;
+	BOOL _large;                         // it is another's -forLargeGroups
+	RDNA4MTLComputePipeline *_forLarge;
 }
 - (MTLResourceID)gpuResourceID { return stateHandle(self); }   // (for a shader's compute_command)
 
 // Translate `function`, with what is linked into it (`linked`: linkedFunctions, then importedLibraries; MPS's depthwise convolution calls its
 // steps through private functions), and load its code object; nil and *error on failure.
 - (instancetype)initWithDevice:(RDNA4MTLDevice *)device function:(id<MTLFunction>)function linked:(NSArray<id<MTLFunction>> *)linked
-                         error:(NSError **)error
+                         large:(BOOL)large error:(NSError **)error
 {
 	if (!(self = [super init]))
 		return nil;
 	_device = device;
+	_large = large;
 	_indicesOnly = [function.name isEqualToString:@"fixIndexBuffer"];
 	_functionName = function.name;
 	// (the dynamic libraries among them apart: the translator does not number them)
@@ -6813,6 +6823,29 @@ static std::vector<__unsafe_unretained RDNA4MTLComputePipeline *> &gLoadedComput
 	if (why && error)
 		*error = why;
 	return why ? nil : self;
+}
+
+// A SIMD has 1536 VGPRs for waves of 32 (768 of a wave of 64's), given out in 24s (12s), and 16 waves at most; a group has the two SIMDs of a
+// CU, or a WGP's four without LDS (WGP_MODE).
+- (NSUInteger)mostThreads
+{
+	const rdna4_program_t &p = _ringLoaded ? _ringProgram : _program;
+	const uint32_t wide = p.properties >> 10 & 1 ? 1 : 2, granules = (((p.rsrc1 & 63) + 1) * 8 + 23) / 24;
+	return MIN(1536 / 24 / granules, 16u) * 32 * wide * (p.rsrc1 >> 29 & 1 ? 4 : 2);
+}
+
+- (RDNA4MTLComputePipeline *)forLargeGroups
+{
+	@synchronized(self) {
+		NSError *why = nil;
+		if (!_forLarge && !_large)
+			_forLarge = [[RDNA4MTLComputePipeline alloc] initWithDevice:_device function:_function
+			                                                     linked:(NSArray<id<MTLFunction>> *)[_linked ?: @[] arrayByAddingObjectsFromArray:_libraries]
+			                                                      large:YES error:&why];
+		if (why)
+			RLOG(@"RDNA4MTL: %@ for groups of more than %lu threads: %@", _functionName, (unsigned long)self.mostThreads, why.localizedDescription);
+		return _forLarge;
+	}
 }
 
 - (NSError *)ensureLoaded
@@ -6865,7 +6898,7 @@ static std::vector<__unsafe_unretained RDNA4MTLComputePipeline *> &gLoadedComput
 	if (!_device.gpu)
 		return rdna4Error(@"the kext's runtime client is not open (root only)", 0);
 	NSData *elf = nil;
-	NSError *why = translateFunction(function, linked, glState(function) ? [NSData data] : nil, 0, &elf, &_buffers);
+	NSError *why = translateFunction(function, linked, glState(function) ? [NSData data] : nil, _large ? kLargeGroups : 0, &elf, &_buffers);
 	if (why)
 		return why;
 	if (const char *dir = diagEnv("RDNA4_DUMP_KERNELS"))   // (a debugging aid: each translated compute kernel's code object, by name)
@@ -9772,6 +9805,18 @@ static NSError *runRereading(RDNA4MTLDevice *device, RDNA4MTLComputePipeline *pi
 	@autoreleasepool {
 		if (!_pipeline) {
 			RLOG(@"RDNA4MTL: a dispatch without a compute pipeline, left out");
+			return;
+		}
+		const NSUInteger inGroup = groupSize.width * groupSize.height * groupSize.depth, most = _pipeline.mostThreads;
+		if (inGroup > most) {
+			RDNA4MTLComputePipeline *const asked = _pipeline, *const large = [asked forLargeGroups];
+			if (!large || inGroup > large.mostThreads) {
+				RLOG(@"RDNA4MTL: a dispatch of %@ in groups of %lu threads, left out: %lu at most", asked.functionName, (unsigned long)inGroup, (unsigned long)most);
+				return;
+			}
+			[self setComputePipelineState:large];
+			[self record:groups groupSize:groupSize grid:grid];
+			_pipeline = asked;
 			return;
 		}
 		// The translator's kernargs: a buffer address per index, u32 threads per group x y z, u32 threads in the grid x y z, the texture table.
@@ -19431,7 +19476,7 @@ static BOOL wholeMetallib(NSData *d)
 		return nil;
 	if (libraries.count)
 		linked = (NSArray<id<MTLFunction>> *)[linked ?: @[] arrayByAddingObjectsFromArray:libraries];
-	return [[RDNA4MTLComputePipeline alloc] initWithDevice:self function:function linked:linked error:error];
+	return [[RDNA4MTLComputePipeline alloc] initWithDevice:self function:function linked:linked large:NO error:error];
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)function error:(NSError **)error

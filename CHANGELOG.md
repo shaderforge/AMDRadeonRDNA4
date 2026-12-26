@@ -301,6 +301,11 @@ otherwise). The newest version is on top. How versions and branches work is in `
   units, half the barriers, and the next step fetched while this one is multiplied. A 4096^3 product takes 1.05 ms on an RX 9070 XT,
   130 TFLOP/s, with all of it in the card's memory. Every layout and odd size is checked exactly (`test/gemmlib-probe.c`, 200 products;
   MLX's own, 96 of 96). `RDNA4_AIR2AMDGPU_GEMMLIB=0` (with `RDNA4_SHADER_CACHE=0`) turns it off.
+- **Compute kernels that ran out of registers get twice as many.** Every kernel was compiled for groups of up to 1024 threads, which leaves
+  a thread 96 registers, and one that needed more kept the rest in memory. Such a kernel is now compiled for groups of up to 512, and
+  once more, when it is first dispatched so, for larger ones (`test/large-groups-probe.m`). MLX's 32-bit products of two plain matrices
+  were up to four times slower than those with a transposed one, and are now as fast: 3.6 -> 6.6 TFLOP/s at 1024, 4.5 -> 13 at 2048 and
+  5.7 -> 15 at 4096 on an RX 9070 XT (`test/mlx-matmul.cpp`).
 - **Many more of MLX's kernels run.** Random numbers, products, quantized models' small and matrix-unit kernels, Winograd convolutions,
   scans and scatters were refused by the translator, which stopped the program. It now takes constant tables of any size, products and 8 and
   16-bit reductions over a SIMD group, quad-group functions, filled and rotated shuffles, matrix loads and stores, and float atomics. All
